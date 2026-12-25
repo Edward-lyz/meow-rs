@@ -345,6 +345,7 @@ const ANYTLS_NODE_KEYS: &[&str] = &[
     "min-idle-session",
     "disable-reuse",
     "handshake-race-delay-ms",
+    "pool-rtt-limit-ms",
     // Rejected or warn-ignored by the adapter's own checks — consumed
     // keys, not unknown ones.
     "ech-opts",
@@ -719,6 +720,7 @@ mod masque_validation_tests {
     fn known_node_keys_covers_anytls_handshake_race() {
         let keys = known_node_keys("anytls").expect("anytls node keys");
         assert!(keys.contains(&"handshake-race-delay-ms"));
+        assert!(keys.contains(&"pool-rtt-limit-ms"));
     }
 
     #[test]

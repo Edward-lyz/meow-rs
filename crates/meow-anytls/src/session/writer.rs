@@ -785,13 +785,14 @@ impl StreamWriter {
         rx.await.map_err(|_| AnyTlsError::SessionClosed)?
     }
 
-    /// Enqueue a stream's opening `[SYN, addr, (Flush), (payload)]` sequence
+    /// Enqueue a stream's opening `[SYN, addr, (probe), (Flush), (payload)]` sequence
     /// under one semaphore acquire, one queue lock, and one writer wakeup so
     /// reused sessions coalesce SYN + destination into a single TLS record.
     pub(crate) async fn enqueue_open_frames(
         &self,
         syn: Frame,
         addr: Frame,
+        probe: Option<Frame>,
         payload: Option<Frame>,
         flush_after_addr: bool,
     ) -> Result<()> {
@@ -807,7 +808,7 @@ impl StreamWriter {
                 "frame payload exceeds u16 length".into(),
             ));
         }
-        let permit_count = 2 + u32::from(payload.is_some());
+        let permit_count = 2 + u32::from(payload.is_some()) + u32::from(probe.is_some());
         let mut permits = match self.budget.try_acquire_many_owned(permit_count) {
             Ok(permits) => permits,
             Err(TryAcquireError::Closed) => return Err(AnyTlsError::SessionClosed),
@@ -818,6 +819,7 @@ impl StreamWriter {
                 .map_err(|_| AnyTlsError::SessionClosed)?,
         };
         let syn_permit = permits.split(1).expect("syn permit");
+        let probe = probe.map(|frame| (frame, permits.split(1).expect("probe permit")));
         let (addr_permit, payload_permit) = if payload.is_some() {
             let addr_permit = permits.split(1).expect("addr permit");
             (addr_permit, Some(permits))
@@ -851,6 +853,20 @@ impl StreamWriter {
                     abandoned: None,
                     fin_commit: None,
                 });
+                if let Some((frame, permit)) = probe {
+                    self.pending_controls.fetch_add(1, Ordering::AcqRel);
+                    state.requests.push_back(WriteRequest::Frame {
+                        frame,
+                        _permit: Some(permit),
+                        _control: Some(ControlTicket {
+                            counter: Arc::clone(&self.pending_controls),
+                        }),
+                        completion: None,
+                        owner: None,
+                        abandoned: None,
+                        fin_commit: None,
+                    });
+                }
                 if flush_after_addr {
                     state.requests.push_back(WriteRequest::Flush(None));
                 }

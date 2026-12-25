@@ -2482,6 +2482,16 @@ fn parse_anytls(
             .as_bool()
             .ok_or_else(|| format!("anytls[{name}]: disable-reuse must be a boolean"))?,
     };
+    let pool_rtt_limit = match config.get("pool-rtt-limit-ms") {
+        None | Some(serde_json::Value::Null) => defaults.pool_rtt_limit,
+        Some(value) => {
+            // A reused v2 session already has a three-second SYN watchdog.
+            let ms = value.as_u64().filter(|ms| *ms <= 3_000).ok_or_else(|| {
+                format!("anytls[{name}]: pool-rtt-limit-ms must be an integer in 0..=3000")
+            })?;
+            std::time::Duration::from_millis(ms)
+        }
+    };
     let pool = meow_proxy::AnytlsPoolOptions {
         check_interval: parse_pool_duration(
             "idle-session-check-interval",
@@ -2490,6 +2500,7 @@ fn parse_anytls(
         idle_timeout: parse_pool_duration("idle-session-timeout", defaults.idle_timeout)?,
         min_idle_sessions,
         disable_reuse,
+        pool_rtt_limit,
     };
     let options = meow_proxy::AnytlsTlsOptions {
         sni: sni.map(str::to_string),

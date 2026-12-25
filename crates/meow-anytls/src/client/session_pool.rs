@@ -23,6 +23,9 @@ pub struct SessionPoolConfig {
 
     /// Disable session reuse so every stream dials and closes its own session (default: false)
     pub disable_reuse: bool,
+
+    /// Relay heartbeat RTT above which a lease counts as slow. Zero disables sampling.
+    pub pool_rtt_limit: Duration,
 }
 
 impl Default for SessionPoolConfig {
@@ -32,6 +35,7 @@ impl Default for SessionPoolConfig {
             idle_timeout: Duration::from_secs(30),
             min_idle_sessions: 0,
             disable_reuse: false,
+            pool_rtt_limit: Duration::ZERO,
         }
     }
 }
@@ -43,7 +47,8 @@ enum LiveState {
 
 struct LiveEntry {
     session: Arc<Session>,
-    seq: u64,
+    idle_key: (bool, u64),
+    slow_streak: u8,
     idle_since: Instant,
     generation: Uint,
     state: LiveState,
@@ -53,8 +58,9 @@ struct PoolState {
     generation: Uint,
     /// All managed sessions keyed by [`Session::id`].
     live: HashMap<u64, LiveEntry>,
-    /// Idle sessions only, ordered by return seq (newest last).
-    idle: BTreeMap<u64, u64>,
+    /// Healthy first on reverse iteration, newest first within each tier.
+    /// The cleanup sweep uses the same order for its minimum idle reserve.
+    idle: BTreeMap<(bool, u64), u64>,
     closing_count: usize,
     closing_waiters: usize,
     next_seq: u64,
@@ -64,12 +70,12 @@ struct PoolState {
 }
 
 impl PoolState {
-    /// Remove `session_id` from `live` and its `seq` slot from `idle`.
-    /// O(log n) via `LiveEntry::seq`; do not scan `idle` with `retain`.
+    /// Remove the exact idle slot in O(log n), without scanning the pool.
     fn take_live(&mut self, session_id: u64) -> Option<Arc<Session>> {
-        let seq = self.live.get(&session_id).map(|e| e.seq);
-        if let Some(seq) = seq {
-            self.idle.remove(&seq);
+        if let Some(entry) = self.live.get(&session_id)
+            && matches!(entry.state, LiveState::Idle)
+        {
+            self.idle.remove(&entry.idle_key);
         }
         self.live.remove(&session_id).map(|e| {
             if matches!(e.state, LiveState::CheckedOut { closing: true, .. }) {
@@ -357,7 +363,7 @@ impl SessionPool {
         }
     }
 
-    /// Take the newest idle session and mark it `CheckedOut`. `Err(generation)`
+    /// Take the newest idle session in the best tier. `Err(generation)`
     /// is the dial ticket captured in the same critical section.
     pub fn checkout(&self) -> Result<Checkout, Uint> {
         self.inner.checkout()
@@ -386,6 +392,9 @@ impl SessionPool {
         let checkout = self
             .inner
             .register_checked_out(Arc::clone(&session), generation)?;
+        if !self.inner.config.disable_reuse && !self.inner.config.pool_rtt_limit.is_zero() {
+            session.pool_probe.get_or_init(Default::default);
+        }
         let inner = Arc::downgrade(&self.inner);
         let session_id = checkout.session_id;
         session.set_pool_close_notify(Box::new(move || {
@@ -578,7 +587,8 @@ impl PoolInner {
             session_id,
             LiveEntry {
                 session: Arc::clone(&session),
-                seq: 0,
+                idle_key: (true, 0),
+                slow_streak: 0,
                 idle_since: Instant::now(),
                 generation,
                 state: LiveState::CheckedOut {
@@ -676,42 +686,73 @@ impl PoolInner {
             if generation != state.generation {
                 return;
             }
-            let matches = match state.live.get(&session_id) {
-                Some(entry) => {
-                    matches!(entry.state, LiveState::CheckedOut { checkout_id: id, .. } if id == checkout_id)
-                }
-                None => false,
+            let Some(entry) = state.live.get_mut(&session_id) else {
+                return;
             };
-            if !matches {
+            if !matches!(entry.state, LiveState::CheckedOut { checkout_id: id, .. } if id == checkout_id)
+            {
                 return;
             }
-            if self.config.disable_reuse
-                || session.is_closed()
-                || state
-                    .live
-                    .get(&session_id)
-                    .is_some_and(|e| e.session.is_closed())
+            let was_closing = matches!(entry.state, LiveState::CheckedOut { closing: true, .. });
+            // Do not consume a new tenant's sample on duplicate or stale FIN.
+            // A short lease ending before its echo is inconclusive, not a loss.
+            let limit = self.config.pool_rtt_limit;
+            if !limit.is_zero()
+                && let Some(slot) = entry.session.pool_probe.get()
+                && let Some(probe) = slot.lock().unwrap().take()
             {
-                let was_closing = state.live.get(&session_id).is_some_and(|e| {
-                    matches!(e.state, LiveState::CheckedOut { closing: true, .. })
-                });
+                let elapsed = probe.rtt.unwrap_or_else(|| probe.started.elapsed());
+                if elapsed >= limit {
+                    entry.slow_streak = entry.slow_streak.saturating_add(1);
+                } else if probe.rtt.is_some() {
+                    entry.slow_streak = 0;
+                }
+                tracing::debug!(
+                    session_id,
+                    stream_id = probe.stream_id,
+                    rtt_ms = elapsed.as_millis() as u64,
+                    echoed = probe.rtt.is_some(),
+                    slow_streak = entry.slow_streak,
+                    "[SessionPool] relay sample"
+                );
+            }
+            let streak = entry.slow_streak;
+            let closed = entry.session.is_closed() || session.is_closed();
+            // One spike only demotes. Require two slow leases with a healthy
+            // spare, or three without one to amortize a fresh TCP+TLS dial.
+            let retire = streak >= 3
+                || (streak >= 2
+                    && state
+                        .idle
+                        .iter()
+                        .rev()
+                        .take_while(|((healthy, _), _)| *healthy)
+                        // Close publishes the flag before its unregister
+                        // callback can acquire this lock. Skip those slots.
+                        .any(|(_, id)| {
+                            state.live.get(id).is_some_and(|other| {
+                                other.generation == generation
+                                    && matches!(other.state, LiveState::Idle)
+                                    && !other.session.is_closed()
+                            })
+                        }));
+            if retire {
+                tracing::debug!(session_id, streak, "[SessionPool] retired slow relay");
+            }
+            if self.config.disable_reuse || closed || retire {
                 (state.take_live(session_id), was_closing)
             } else {
-                let seq = state.next_seq;
+                let key = (streak == 0, state.next_seq);
                 state.next_seq = state.next_seq.wrapping_add(1);
-                let mut was_closing = false;
                 if let Some(entry) = state.live.get_mut(&session_id) {
-                    if matches!(entry.state, LiveState::CheckedOut { closing: true, .. }) {
-                        was_closing = true;
-                    }
                     entry.state = LiveState::Idle;
                     entry.idle_since = Instant::now();
-                    entry.seq = seq;
+                    entry.idle_key = key;
                 }
                 if was_closing {
                     state.closing_count = state.closing_count.saturating_sub(1);
                 }
-                state.idle.insert(seq, session_id);
+                state.idle.insert(key, session_id);
                 self.ensure_cleanup_task_locked(&mut state, session);
                 tracing::debug!(
                     "[SessionPool] Returned session to idle (id={session_id}, idle={})",
@@ -937,6 +978,7 @@ mod tests {
         assert_eq!(config.idle_timeout, Duration::from_secs(30));
         assert_eq!(config.min_idle_sessions, 0);
         assert!(!config.disable_reuse);
+        assert_eq!(config.pool_rtt_limit, Duration::ZERO);
     }
 
     #[test]
@@ -946,6 +988,7 @@ mod tests {
             idle_timeout: Duration::from_secs(45),
             min_idle_sessions: 5,
             disable_reuse: true,
+            pool_rtt_limit: Duration::from_millis(600),
         };
 
         assert_eq!(config.check_interval, Duration::from_secs(10));
@@ -1047,8 +1090,129 @@ mod tests {
         let newer = test_session();
         register_idle(&pool, Arc::clone(&older));
         register_idle(&pool, Arc::clone(&newer));
+        assert!(newer.pool_probe.get().is_none());
         let checkout = pool.checkout().expect("newest");
         assert!(Arc::ptr_eq(&checkout.session, &newer));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_relay_yields_to_healthy_spare_then_retires_only_on_return() {
+        use crate::session::session::PoolProbe;
+        let limit = Duration::from_millis(600);
+        let pool = SessionPool::with_config(SessionPoolConfig {
+            pool_rtt_limit: limit,
+            ..Default::default()
+        });
+        let fast = test_session();
+        let slow = test_session();
+        register_idle(&pool, Arc::clone(&fast));
+        let first = pool
+            .register_checked_out(Arc::clone(&slow), pool.generation())
+            .unwrap();
+        let slot = slow.pool_probe.get().unwrap();
+        *slot.lock().unwrap() = Some(PoolProbe {
+            stream_id: 1,
+            started: Instant::now(),
+            rtt: Some(limit),
+        });
+        pool.return_checkout(&first);
+        let preferred = pool.checkout().unwrap();
+        assert!(Arc::ptr_eq(&preferred.session, &fast));
+        let fallback = pool.checkout().unwrap();
+        assert!(Arc::ptr_eq(&fallback.session, &slow));
+        pool.return_checkout(&preferred);
+        *slot.lock().unwrap() = Some(PoolProbe {
+            stream_id: 2,
+            started: Instant::now(),
+            rtt: None,
+        });
+        tokio::time::advance(limit).await;
+        pool.return_checkout(&first);
+        assert!(
+            slot.lock().unwrap().is_some(),
+            "stale FIN stole a newer sample"
+        );
+        assert!(!slow.is_closed());
+        assert_eq!(pool.live_len(), 2);
+        pool.return_checkout(&fallback);
+        assert_eq!((pool.live_len(), pool.idle_len()), (1, 1));
+        tokio::time::timeout(Duration::from_secs(1), slow.wait_closed())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&pool.checkout().unwrap().session, &fast));
+    }
+
+    #[tokio::test]
+    async fn closed_spare_awaiting_unregister_does_not_force_a_cold_dial() {
+        use crate::session::session::PoolProbe;
+        let limit = Duration::from_millis(600);
+        let pool = SessionPool::with_config(SessionPoolConfig {
+            pool_rtt_limit: limit,
+            ..Default::default()
+        });
+        let relay = test_session();
+        register_idle(&pool, Arc::clone(&relay));
+        for stream_id in 1..=2 {
+            let checkout = pool.checkout().unwrap();
+            if stream_id == 2 {
+                let stale = test_session();
+                register_idle(&pool, Arc::clone(&stale));
+                // Model the window between close publication and unregister.
+                stale.set_pool_close_notify(Box::new(|| {}));
+                stale.close().await.unwrap();
+                assert!(stale.is_closed());
+                assert_eq!(pool.idle_len(), 1);
+            }
+            *relay.pool_probe.get().unwrap().lock().unwrap() = Some(PoolProbe {
+                stream_id,
+                started: Instant::now(),
+                rtt: Some(limit),
+            });
+            pool.return_checkout(&checkout);
+        }
+        let surviving = pool.checkout().expect("keep the only usable session");
+        assert!(Arc::ptr_eq(&surviving.session, &relay));
+        assert_eq!(pool.live_len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sole_relay_tolerates_jitter_recovers_and_expires_on_three_slow_leases() {
+        use crate::session::session::PoolProbe;
+        let limit = Duration::from_millis(600);
+        let pool = SessionPool::with_config(SessionPoolConfig {
+            pool_rtt_limit: limit,
+            ..Default::default()
+        });
+        let relay = test_session();
+        register_idle(&pool, Arc::clone(&relay));
+        let slot = relay.pool_probe.get().unwrap();
+        // A quick close without a response supplies no evidence either way.
+        for (index, (rtt, streak)) in [
+            (Some(limit), 1),
+            (None, 1),
+            (Some(limit), 2),
+            (Some(limit / 2), 0),
+            (Some(limit), 1),
+            (Some(limit), 2),
+            (Some(limit), 3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let checkout = pool.checkout().unwrap();
+            *slot.lock().unwrap() = Some(PoolProbe {
+                stream_id: (index + 1) as u32,
+                started: Instant::now(),
+                rtt,
+            });
+            pool.return_checkout(&checkout);
+            if streak < 3 {
+                let state = pool.inner.state.lock().unwrap();
+                assert_eq!(state.live[&relay.id()].slow_streak, streak);
+                assert_eq!(state.idle.last_key_value().unwrap().0.0, streak == 0);
+            }
+        }
+        assert_eq!((pool.live_len(), pool.idle_len()), (0, 0));
     }
 
     #[tokio::test]
@@ -1187,6 +1351,7 @@ mod tests {
             idle_timeout: Duration::ZERO,
             min_idle_sessions: 0,
             disable_reuse: false,
+            ..SessionPoolConfig::default()
         });
         let idle = test_session();
         register_idle(&pool, Arc::clone(&idle));
@@ -1215,6 +1380,7 @@ mod tests {
             idle_timeout: Duration::from_secs(60),
             min_idle_sessions: 1,
             disable_reuse: false,
+            ..SessionPoolConfig::default()
         });
         let old = test_session();
         register_idle(&pool, Arc::clone(&old));
@@ -1287,6 +1453,7 @@ mod tests {
     async fn disable_reuse_bypasses_idle_and_closes_on_return() {
         let pool = SessionPool::with_config(SessionPoolConfig {
             disable_reuse: true,
+            pool_rtt_limit: Duration::from_millis(600),
             ..SessionPoolConfig::default()
         });
         assert!(!pool.has_cleanup_task());
@@ -1295,6 +1462,7 @@ mod tests {
         let checkout = pool
             .register_checked_out(Arc::clone(&first), pool.generation())
             .expect("register");
+        assert!(first.pool_probe.get().is_none());
         assert_eq!(pool.live_len(), 1);
         assert_eq!(pool.idle_len(), 0);
         assert!(pool.checkout().is_err());
@@ -1377,6 +1545,7 @@ mod tests {
             idle_timeout: Duration::ZERO,
             min_idle_sessions: 0,
             disable_reuse: false,
+            ..SessionPoolConfig::default()
         }));
         let sessions: Vec<Arc<Session>> = (0..3).map(|_| test_session()).collect();
         for session in &sessions {

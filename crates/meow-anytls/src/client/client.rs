@@ -3197,6 +3197,7 @@ mod tests {
                     idle_timeout,
                     min_idle_sessions: 0,
                     disable_reuse: false,
+                    ..SessionPoolConfig::default()
                 },
             );
             let (_stream, session) = client

@@ -1823,7 +1823,7 @@ fn parse_anytls_wires_session_pool_options_and_validates_bounds() {
 
     let cfg = anytls_config(&format!(
         "{ANYTLS_BASE}idle-session-check-interval: 15\nidle-session-timeout: 45\n\
-         min-idle-session: 2\ndisable-reuse: true\n"
+         min-idle-session: 2\ndisable-reuse: true\npool-rtt-limit-ms: 600\n"
     ));
     let (adapter, logs) = capture_warns(|| parse_anytls("jp", &cfg, None));
     let adapter = adapter.expect("custom pool options must parse");
@@ -1838,12 +1838,13 @@ fn parse_anytls_wires_session_pool_options_and_validates_bounds() {
             idle_timeout: Duration::from_secs(45),
             min_idle_sessions: 2,
             disable_reuse: true,
+            pool_rtt_limit: Duration::from_millis(600),
         }
     );
 
     let zero_and_null = anytls_config(&format!(
         "{ANYTLS_BASE}idle-session-check-interval: 0\nidle-session-timeout: 0\n\
-         min-idle-session: null\ndisable-reuse: null\n"
+         min-idle-session: null\ndisable-reuse: null\npool-rtt-limit-ms: null\n"
     ));
     let adapter = parse_anytls("jp", &zero_and_null, None).expect("0 and null normalize");
     assert_eq!(
@@ -1889,6 +1890,11 @@ fn parse_anytls_wires_session_pool_options_and_validates_bounds() {
         ("handshake-race-delay-ms", "'500'"),
         ("handshake-race-delay-ms", "-1"),
         ("handshake-race-delay-ms", "5001"),
+        ("pool-rtt-limit-ms", "-1"),
+        ("pool-rtt-limit-ms", "3001"),
+        ("pool-rtt-limit-ms", "'600'"),
+        ("pool-rtt-limit-ms", "3.5"),
+        ("pool-rtt-limit-ms", "true"),
     ] {
         let bad = anytls_config(&format!("{ANYTLS_BASE}{field}: {value}\n"));
         let err = parse_proxy(&bad)

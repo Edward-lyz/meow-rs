@@ -548,6 +548,14 @@ impl SynWatchdog {
     }
 }
 
+/// Only the exclusive pool installs this slot. The stream ID keeps late
+/// responses from an earlier lease out of the current sample.
+pub(crate) struct PoolProbe {
+    pub(crate) stream_id: u32,
+    pub(crate) started: Instant,
+    pub(crate) rtt: Option<Duration>,
+}
+
 /// Session manages multiple streams over a single TLS connection.
 pub struct Session {
     id: u64,
@@ -619,6 +627,8 @@ pub struct Session {
     /// One-shot pool unregister, fired after `is_closed` is published.
     /// Weak-referenced by the pool so this cannot keep the pool alive.
     pool_close_notify: std::sync::Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>,
+    // Keep the full sample and its mutex out of server and disabled sessions.
+    pub(crate) pool_probe: std::sync::OnceLock<Box<std::sync::Mutex<Option<PoolProbe>>>>,
 
     /// Runtime the session's I/O tasks were spawned on. Off-runtime Drop
     /// spawns `close()` here instead of requiring the dropper's Handle.
@@ -806,6 +816,7 @@ impl Session {
             client_demux: Some(Arc::new(ClientDemuxMeter::default())),
             client_settings_received: std::sync::atomic::AtomicBool::new(false),
             pool_close_notify: std::sync::Mutex::new(None),
+            pool_probe: std::sync::OnceLock::new(),
             runtime: tokio::runtime::Handle::try_current().ok(),
             #[cfg(test)]
             fail_open_stream: std::sync::atomic::AtomicBool::new(false),
@@ -888,6 +899,7 @@ impl Session {
             client_demux: None,
             client_settings_received: std::sync::atomic::AtomicBool::new(false),
             pool_close_notify: std::sync::Mutex::new(None),
+            pool_probe: std::sync::OnceLock::new(),
             runtime: tokio::runtime::Handle::try_current().ok(),
             #[cfg(test)]
             fail_open_stream: std::sync::atomic::AtomicBool::new(false),
@@ -2547,9 +2559,18 @@ impl Session {
                 );
             }
             Command::HeartResponse => {
-                // Heartbeat response - log for now
                 if !frame.data.is_empty() {
                     return Err(AnyTlsError::Protocol("HeartResponse with payload".into()));
+                }
+                // Regular keepalives use ID zero. The pool never waits for
+                // this reply, and only the first matching echo counts.
+                if frame.stream_id != 0
+                    && let Some(slot) = self.pool_probe.get()
+                    && let Some(probe) = slot.lock().unwrap().as_mut()
+                    && probe.stream_id == frame.stream_id
+                    && probe.rtt.is_none()
+                {
+                    probe.rtt = Some(probe.started.elapsed());
                 }
                 tracing::debug!(
                     "[Session] Received HeartResponse (stream_id={})",
@@ -2629,7 +2650,7 @@ impl Session {
     }
 
     /// Open a client proxy stream, optionally installing its owner-end callback
-    /// under the same `streams` write lock, and enqueue `[SYN, addr, (Flush),
+    /// under the same `streams` write lock, and enqueue `[SYN, addr, (probe), (Flush),
     /// (payload)]` as one FIFO batch with one writer wakeup.
     pub(crate) async fn open_stream_with_initial_frames(
         self: &Arc<Self>,
@@ -2637,6 +2658,7 @@ impl Session {
         payload: Option<Bytes>,
         owner_end: Option<(OwnerEndCallback, Box<dyn FnOnce() -> bool + Send>)>,
     ) -> Result<Arc<Stream>> {
+        let pooled = owner_end.is_some();
         let (stream, _synack_rx, mut guard) = self.register_open_stream(owner_end, false).await?;
         let stream_id = stream.id();
         let syn = Frame::control(Command::Syn, stream_id);
@@ -2647,8 +2669,23 @@ impl Session {
         // Only emit the bootstrap Flush marker while `buffering` still holds
         // (stream 1); reused sessions already have buffering disabled.
         let flush_after_addr = self.buffering.load(std::sync::atomic::Ordering::Relaxed);
+        // Measure the relay, not the destination's connect or HTTP delay.
+        // Include writer backlog but never start a timer or wait for a pong.
+        let probe = if pooled
+            && stream_id != 0
+            && let Some(slot) = self.pool_probe.get()
+        {
+            *slot.lock().unwrap() = Some(PoolProbe {
+                stream_id,
+                started: Instant::now(),
+                rtt: None,
+            });
+            Some(Frame::control(Command::HeartRequest, stream_id))
+        } else {
+            None
+        };
         self.stream_data_tx
-            .enqueue_open_frames(syn, addr, payload_frame, flush_after_addr)
+            .enqueue_open_frames(syn, addr, probe, payload_frame, flush_after_addr)
             .await?;
         guard.disarm();
         Ok(stream)
@@ -4425,6 +4462,62 @@ mod tests {
         })
         .await
         .expect("frame writer stalled")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pool_probe_preserves_payload_and_matches_only_one_echo_per_lease() {
+        let (io, mut peer) = create_connected_streams();
+        let (reader, writer) = tokio::io::split(io);
+        let mut session =
+            Session::new_client(reader, writer, create_test_padding().into_shared(), None);
+        session.send_padding = false;
+        let session = Arc::new(session);
+        session.disable_buffering();
+        let slot = session.pool_probe.get_or_init(Default::default);
+        let worker = Arc::clone(&session);
+        let task = tokio::spawn(async move { worker.process_stream_data().await });
+        let addr = Bytes::from_static(&[1, 127, 0, 0, 1, 1, 187]);
+        let data = Bytes::from_static(b"one payload");
+        let stream = session
+            .open_stream_with_initial_frames(
+                addr.clone(),
+                Some(data.clone()),
+                Some((Box::new(|_| {}), Box::new(|| true))),
+            )
+            .await
+            .unwrap();
+        let id = stream.id();
+        for (cmd, payload) in [
+            (Command::Syn, Bytes::new()),
+            (Command::Push, addr),
+            (Command::HeartRequest, Bytes::new()),
+            (Command::Push, data),
+        ] {
+            let f = read_frame(&mut peer).await;
+            assert_eq!((f.cmd, f.stream_id, f.data), (cmd, id, payload));
+        }
+        for other in [0, id + 1] {
+            session
+                .handle_frame(Frame::control(Command::HeartResponse, other))
+                .await
+                .unwrap();
+            assert!(slot.lock().unwrap().as_ref().unwrap().rtt.is_none());
+        }
+        let started = slot.lock().unwrap().as_ref().unwrap().started;
+        time::advance(Duration::from_millis(200)).await;
+        let expected = started.elapsed();
+        session
+            .handle_frame(Frame::control(Command::HeartResponse, id))
+            .await
+            .unwrap();
+        time::advance(Duration::from_secs(1)).await;
+        session
+            .handle_frame(Frame::control(Command::HeartResponse, id))
+            .await
+            .unwrap();
+        assert_eq!(slot.lock().unwrap().as_ref().unwrap().rtt, Some(expected));
+        session.initiate_close();
+        task.abort();
     }
 
     #[tokio::test]
