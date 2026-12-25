@@ -431,7 +431,7 @@ Obfuscated-TLS outbound (requires the `anytls` feature).
 | `min-idle-session` | usize | | `0` | Minimum number of newest idle sessions kept past `idle-session-timeout` |
 | `disable-reuse` | bool | | `false` | Dial a dedicated TLS session per stream and close it immediately when the stream ends |
 | `handshake-race-delay-ms` | integer | | `0` | Local extension. For a new direct connection still waiting for TLS, start one backup after this many milliseconds. Zero disables it. Range 0–5000. Only the winner sends AnyTLS authentication and opens streams. |
-| `pool-rtt-limit-ms` | integer | | `0` | Local extension for relays that echo the stream ID in HeartResponse. Range 0–3000 ms. Zero disables it. A slow heartbeat demotes the session on return. Two consecutive slow samples retire it with a healthy spare, three without one. A fast sample restores priority. No extra timer or wait. |
+| `pool-open-limit-ms` | integer | | `0` | Local extension. Range 0–3000 ms. Zero disables it. A slow SYNACK demotes a connection on return. Two consecutive slow opens retire it with a healthy spare, three without one. A fast open restores priority. Uses existing frames. May include the relay's upstream connect time. |
 
 Unsupported mihomo options: an enabled `ech-opts` and `certificate` /
 `private-key` (client certificate) are refused at config load, since
