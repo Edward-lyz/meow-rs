@@ -430,6 +430,7 @@ Obfuscated-TLS outbound (requires the `anytls` feature).
 | `idle-session-timeout` | u64 | | `30` | Seconds an idle session stays cached before closing (`0` uses `30`) |
 | `min-idle-session` | usize | | `0` | Minimum number of newest idle sessions kept past `idle-session-timeout` |
 | `disable-reuse` | bool | | `false` | Dial a dedicated TLS session per stream and close it immediately when the stream ends |
+| `handshake-race-delay-ms` | integer | | `0` | Local extension. For a new direct connection still waiting for TLS, start one backup after this many milliseconds. Zero disables it. Range 0–5000. Only the winner sends AnyTLS authentication and opens streams. |
 
 Unsupported mihomo options: an enabled `ech-opts` and `certificate` /
 `private-key` (client certificate) are refused at config load, since

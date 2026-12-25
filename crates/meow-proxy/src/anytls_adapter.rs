@@ -252,6 +252,11 @@ impl AnytlsAdapter {
         self
     }
 
+    /// Apply the opt-in delay before the adapter is shared by the registry.
+    pub fn set_handshake_race_delay(&mut self, delay: std::time::Duration) {
+        self.client.set_handshake_race_delay(delay);
+    }
+
     /// Live and idle session counts `(live, idle)`. Integration tests wait
     /// for idle return after Drop before asserting sequential reuse.
     pub fn pool_counts(&self) -> (usize, usize) {

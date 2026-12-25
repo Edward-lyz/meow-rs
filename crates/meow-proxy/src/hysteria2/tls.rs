@@ -28,6 +28,27 @@ const DGRAM_QUEUE_LEN: usize = 1024;
 /// quic-go's ceiling (1500 − IPv6 40 − UDP 8); PMTUD finds the path's.
 pub(super) const MAX_SEND_UDP_PAYLOAD: usize = 1452;
 
+fn quic_payload_limit(config: &Config, mtu_hint: Option<usize>) -> Result<usize> {
+    // Preserve the existing wire budget. Salamander adds its salt *after*
+    // quiche's PMTU probe, so a 1452-byte probe used to become 1460 bytes.
+    // A 1480-byte IPv4 PPPoE link can carry 1452 UDP payload bytes.
+    let budget = mtu_hint
+        .unwrap_or(MAX_SEND_UDP_PAYLOAD)
+        .min(MAX_SEND_UDP_PAYLOAD);
+    let overhead = if matches!(config.obfs, Some(super::ObfsConfig::Salamander { .. })) {
+        super::obfs::SALAMANDER_SALT_LEN
+    } else {
+        0
+    };
+    // QUIC Initial datagrams must fit the socket's envelope (RFC 9000 §14).
+    if budget < 1200 + overhead {
+        return Err(Error::config(
+            "HY2 path cannot carry a 1200-byte QUIC Initial",
+        ));
+    }
+    Ok(budget - overhead)
+}
+
 /// Flow-control windows in effect, bytes.
 #[derive(Debug, PartialEq, Eq)]
 struct Windows {
@@ -114,14 +135,16 @@ pub(super) fn parse_ip_literal(name: &str) -> Option<IpAddr> {
 pub(super) fn build_quiche_config(
     config: &Config,
     verify_ip: Option<IpAddr>,
+    mtu_hint: Option<usize>,
 ) -> Result<quiche::Config> {
-    build_quiche_config_inner(config, verify_ip, &[])
+    build_quiche_config_inner(config, verify_ip, &[], mtu_hint)
 }
 
 fn build_quiche_config_inner(
     config: &Config,
     verify_ip: Option<IpAddr>,
     extra_roots: &[&boring::x509::X509],
+    mtu_hint: Option<usize>,
 ) -> Result<quiche::Config> {
     let mut ssl = SslContextBuilder::new(SslMethod::tls())
         .map_err(|e| Error::tls(format!("boring SslContextBuilder: {e}")))?;
@@ -179,7 +202,7 @@ fn build_quiche_config_inner(
     // the whole datagram at the server's defragger. quic-go (Hysteria,
     // mihomo) grows to 1452 with DPLPMTUD; do the same, probing so a
     // smaller path MTU (PPPoE + IPv6) is found rather than black-holed.
-    quic.set_max_send_udp_payload_size(MAX_SEND_UDP_PAYLOAD);
+    quic.set_max_send_udp_payload_size(quic_payload_limit(config, mtu_hint)?);
     quic.discover_pmtu(true);
 
     Ok(quic)
@@ -305,6 +328,30 @@ mod tests {
     use tokio::net::UdpSocket;
 
     #[test]
+    fn salamander_mtu_includes_salt_on_the_wire() {
+        let mut config = Config::default();
+        assert_eq!(
+            quic_payload_limit(&config, None).unwrap(),
+            MAX_SEND_UDP_PAYLOAD
+        );
+        assert_eq!(quic_payload_limit(&config, Some(1280)).unwrap(), 1280);
+        config.obfs = Some(super::super::ObfsConfig::Salamander {
+            password: "test".into(),
+        });
+        let outer = super::super::obfs::Salamander::new(b"test");
+        for (hint, expected) in [
+            (None, 1452),
+            (Some(1600), 1452),
+            (Some(1280), 1280),
+            (Some(1208), 1208),
+        ] {
+            let size = quic_payload_limit(&config, hint).unwrap();
+            assert_eq!(outer.encode(&vec![0; size]).len(), expected);
+        }
+        assert!(quic_payload_limit(&config, Some(1207)).is_err());
+    }
+
+    #[test]
     fn parses_sha256_pin_variants() {
         let raw = "sha256=AA:BB cc";
         let mut padded = String::from(raw);
@@ -326,7 +373,7 @@ mod tests {
             insecure: true,
             ..Config::default()
         };
-        assert!(build_quiche_config(&cfg, None).is_ok());
+        assert!(build_quiche_config(&cfg, None, None).is_ok());
     }
 
     /// `skip-cert-verify: true` alongside a `fingerprint` used to win, quietly
@@ -508,7 +555,7 @@ mod tests {
         let client_addr = client_sock.local_addr().unwrap();
 
         let verify_ip = parse_ip_literal(&client_cfg.server_name);
-        let mut client_config = build_quiche_config_inner(client_cfg, verify_ip, extra_roots)
+        let mut client_config = build_quiche_config_inner(client_cfg, verify_ip, extra_roots, None)
             .map_err(|e| e.to_string())?;
         let scid = quiche::ConnectionId::from_ref(&[7u8; quiche::MAX_CONN_ID_LEN]);
         let quiche_sni = if verify_ip.is_some() {

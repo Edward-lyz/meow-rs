@@ -15,6 +15,53 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::sync::Semaphore;
+
+// At most two extra sockets per process, even when a whole page fans out.
+// An established stream, authentication and application writes never race.
+static EXTRA_HANDSHAKES: Semaphore = Semaphore::const_new(2);
+
+async fn first_handshake<T, F>(
+    delay: Option<Duration>,
+    limit: &Semaphore,
+    connect: impl Fn() -> F,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    let Some(delay) = delay else {
+        return connect().await;
+    };
+    let first = connect();
+    tokio::pin!(first);
+    // Keep the original future alive across the timeout. On a healthy link
+    // there is no second socket, and a prompt error propagates immediately.
+    if let Ok(ready) = tokio::time::timeout(delay, first.as_mut()).await {
+        return ready;
+    }
+    let Ok(permit) = limit.try_acquire() else {
+        return first.await;
+    };
+    tracing::debug!("AnyTLS direct TLS handshake still pending, starting one backup");
+    let backup = connect();
+    tokio::pin!(backup);
+    // Poll both in this task. Cancelling the caller drops both sockets.
+    tokio::select! {
+        biased;
+        primary = &mut first => match primary {
+            Ok(stream) => Ok(stream),
+            Err(error) => backup.await.or(Err(error)),
+        },
+        candidate = &mut backup => match candidate {
+            Ok(stream) => Ok(stream),
+            Err(_) => {
+                drop(permit);
+                first.await
+            }
+        },
+    }
+}
 
 /// Serializes owner-end settlement with the fixed frame-enqueue sequence of
 /// one proxy open. A fast remote FIN may evict the stream while that sequence
@@ -116,6 +163,7 @@ pub struct Client {
     /// hands out was established the same way — pooled sessions can never
     /// be mixed across the two transport classes.
     transport_dialer: Option<Arc<dyn TransportDialer>>,
+    handshake_race_delay: Option<Duration>,
     /// Padding factory in force for this server, shared with every session the
     /// client opens so an `UpdatePaddingScheme` push outlives the session that
     /// received it.
@@ -161,12 +209,18 @@ impl Client {
             server_addr,
             tls,
             transport_dialer: None,
+            handshake_race_delay: None,
             padding: padding.into_shared(),
             session_pool,
             pool_config,
             #[cfg(test)]
             pre_publish: tokio::sync::Mutex::new(None),
         }
+    }
+
+    /// Only direct, new connections may try a second verified transport.
+    pub fn set_handshake_race_delay(&mut self, delay: Duration) {
+        self.handshake_race_delay = (!delay.is_zero()).then_some(delay);
     }
 
     /// Install the per-client [`TransportDialer`] sessions are
@@ -350,6 +404,79 @@ impl Client {
             .ok_or(AnyTlsError::SessionClosed)
     }
 
+    // Stop at verified TLS. Only the winner enters session_over_transport.
+    async fn direct_handshake(&self) -> Result<Box<dyn crate::util::AsyncStream>> {
+        tracing::trace!(
+            "[Client] Connecting TCP to {} (this may trigger DNS lookup)",
+            self.server_addr
+        );
+        // Dial via the socket-protect helper: an installed `TcpDialer`
+        // (host-app bridge, e.g. meow-common's resolver + protector stack)
+        // takes the whole resolve+connect path; otherwise the fallback
+        // applies the `SocketProtector` (Android) around a system-resolver
+        // dial, degrading to plain `TcpStream::connect` off-Android. The
+        // dialer hook matters inside VPN apps whose system DNS is a fake-IP
+        // server — `lookup_host` there returns unroutable fake IPs.
+        let tcp_stream = match crate::util::socket_protect::connect_tcp_addr(&self.server_addr)
+            .await
+        {
+            Ok(stream) => stream,
+            Err(e) => {
+                tracing::error!("[Client] Failed to connect to {}: {}", self.server_addr, e);
+
+                // Provide helpful error messages
+                let error_str = format!("{}", e);
+                if error_str.contains("lookup")
+                    || error_str.contains("DNS")
+                    || error_str.contains("Try again")
+                {
+                    tracing::error!("[Client] DNS resolution failed for '{}'", self.server_addr);
+                    tracing::error!("[Client] Troubleshooting steps:");
+                    tracing::error!(
+                        "[Client]   1. Check if server address is correct: {}",
+                        self.server_addr
+                    );
+                    tracing::error!("[Client]   2. Try using IP address instead of hostname");
+                    tracing::error!(
+                        "[Client]   3. Test DNS: nslookup $(echo {} | cut -d: -f1)",
+                        self.server_addr
+                    );
+                    tracing::error!(
+                        "[Client]   4. Test TCP connection: nc -zv $(echo {} | cut -d: -f1) $(echo {} | cut -d: -f2)",
+                        self.server_addr,
+                        self.server_addr
+                    );
+                } else if error_str.contains("Connection refused") {
+                    tracing::error!(
+                        "[Client] Connection refused. Server may not be running or not listening on {}",
+                        self.server_addr
+                    );
+                } else if error_str.contains("Connection timed out") {
+                    tracing::error!(
+                        "[Client] Connection timed out. Check network connectivity and firewall settings"
+                    );
+                }
+
+                return Err(AnyTlsError::Io(e));
+            }
+        };
+        // `connect_tcp_addr` already tuned the stream at the
+        // dispatch: bridge-owned dials keep the host's keepalive
+        // posture plus NODELAY; the standalone fallback got this
+        // crate's defaults.
+        tracing::debug!(
+            "[Client] TCP connection established to {}",
+            self.server_addr
+        );
+
+        // Perform TLS handshake through the host-supplied hook
+        tracing::trace!("[Client] Starting TLS handshake");
+        self.tls.connect(tcp_stream).await.map_err(|e| {
+            tracing::error!("[Client] TLS handshake failed: {}", e);
+            e
+        })
+    }
+
     fn owner_end_install(state: &Arc<CheckoutState>) -> OwnerEndInstall {
         // Weak: Stream's owner-end must not keep CheckoutState (and thus
         // Session) alive after the checkout is dropped — otherwise
@@ -428,86 +555,10 @@ impl Client {
                 })?
             }
             None => {
-                tracing::trace!(
-                    "[Client] Connecting TCP to {} (this may trigger DNS lookup)",
-                    self.server_addr
-                );
-                // Dial via the socket-protect helper: an installed `TcpDialer`
-                // (host-app bridge, e.g. meow-common's resolver + protector stack)
-                // takes the whole resolve+connect path; otherwise the fallback
-                // applies the `SocketProtector` (Android) around a system-resolver
-                // dial, degrading to plain `TcpStream::connect` off-Android. The
-                // dialer hook matters inside VPN apps whose system DNS is a fake-IP
-                // server — `lookup_host` there returns unroutable fake IPs.
-                let tcp_stream = match crate::util::socket_protect::connect_tcp_addr(
-                    &self.server_addr,
-                )
-                .await
-                {
-                    Ok(stream) => stream,
-                    Err(e) => {
-                        tracing::error!(
-                            "[Client] Failed to connect to {}: {}",
-                            self.server_addr,
-                            e
-                        );
-
-                        // Provide helpful error messages
-                        let error_str = format!("{}", e);
-                        if error_str.contains("lookup")
-                            || error_str.contains("DNS")
-                            || error_str.contains("Try again")
-                        {
-                            tracing::error!(
-                                "[Client] DNS resolution failed for '{}'",
-                                self.server_addr
-                            );
-                            tracing::error!("[Client] Troubleshooting steps:");
-                            tracing::error!(
-                                "[Client]   1. Check if server address is correct: {}",
-                                self.server_addr
-                            );
-                            tracing::error!(
-                                "[Client]   2. Try using IP address instead of hostname"
-                            );
-                            tracing::error!(
-                                "[Client]   3. Test DNS: nslookup $(echo {} | cut -d: -f1)",
-                                self.server_addr
-                            );
-                            tracing::error!(
-                                "[Client]   4. Test TCP connection: nc -zv $(echo {} | cut -d: -f1) $(echo {} | cut -d: -f2)",
-                                self.server_addr,
-                                self.server_addr
-                            );
-                        } else if error_str.contains("Connection refused") {
-                            tracing::error!(
-                                "[Client] Connection refused. Server may not be running or not listening on {}",
-                                self.server_addr
-                            );
-                        } else if error_str.contains("Connection timed out") {
-                            tracing::error!(
-                                "[Client] Connection timed out. Check network connectivity and firewall settings"
-                            );
-                        }
-
-                        return Err(AnyTlsError::Io(e));
-                    }
-                };
-                // `connect_tcp_addr` already tuned the stream at the
-                // dispatch: bridge-owned dials keep the host's keepalive
-                // posture plus NODELAY; the standalone fallback got this
-                // crate's defaults.
-                tracing::debug!(
-                    "[Client] TCP connection established to {}",
-                    self.server_addr
-                );
-
-                // Perform TLS handshake through the host-supplied hook
-                tracing::trace!("[Client] Starting TLS handshake");
-                self.tls.connect(tcp_stream).await.map_err(|e| {
-                    tracing::error!("[Client] TLS handshake failed: {}", e);
-                    e
-                })?
+                first_handshake(self.handshake_race_delay, &EXTRA_HANDSHAKES, || {
+                    self.direct_handshake()
+                })
+                .await?
             }
         };
         tracing::debug!("[Client] TLS handshake successful");
@@ -909,6 +960,60 @@ mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpStream;
     use tokio::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_race_starts_one_delayed_backup_and_cancels_the_loser() {
+        let starts = std::cell::Cell::new(0u8);
+        let slots = Semaphore::new(1);
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        let primary = std::cell::RefCell::new(Some(tx));
+        let start = tokio::time::Instant::now();
+        let delay = Duration::from_millis(500);
+        let winner = first_handshake(Some(delay), &slots, || async {
+            starts.set(starts.get() + 1);
+            let signal = primary.borrow_mut().take();
+            if let Some(_guard) = signal {
+                std::future::pending::<()>().await;
+            }
+            Ok(starts.get())
+        })
+        .await
+        .unwrap();
+        assert_eq!(start.elapsed(), delay);
+        assert_eq!(winner, 2);
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_race_keeps_a_working_primary_and_bounds_fanout() {
+        let delay = Duration::from_millis(500);
+        for (option, capacity, latency_ms, attempts) in [
+            (None, 1, 600, 1),
+            (Some(delay), 0, 600, 1),
+            (Some(delay), 1, 100, 1),
+            (Some(delay), 1, 600, 2),
+        ] {
+            let slots = Semaphore::new(capacity);
+            let starts = std::cell::Cell::new(0);
+            let answer = first_handshake(option, &slots, || async {
+                starts.set(starts.get() + 1);
+                if starts.get() > 1 {
+                    return Err(AnyTlsError::SessionClosed);
+                }
+                tokio::time::sleep(Duration::from_millis(latency_ms)).await;
+                Ok(42)
+            })
+            .await
+            .unwrap();
+            assert_eq!(answer, 42);
+            assert_eq!(starts.get(), attempts);
+            assert_eq!(slots.available_permits(), capacity);
+        }
+    }
 
     /// `create_proxy_stream_on_tls` never touches the TLS hook (the caller
     /// supplies an already-handshaken stream), so a stub suffices.

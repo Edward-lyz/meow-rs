@@ -1885,6 +1885,10 @@ fn parse_anytls_wires_session_pool_options_and_validates_bounds() {
         ("disable-reuse", "1"),
         ("disable-reuse", "'true'"),
         ("disable-reuse", "[]"),
+        ("handshake-race-delay-ms", "true"),
+        ("handshake-race-delay-ms", "'500'"),
+        ("handshake-race-delay-ms", "-1"),
+        ("handshake-race-delay-ms", "5001"),
     ] {
         let bad = anytls_config(&format!("{ANYTLS_BASE}{field}: {value}\n"));
         let err = parse_proxy(&bad)

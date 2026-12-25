@@ -530,10 +530,7 @@ pub(super) async fn connect_addr_with_io(
     };
 
     let verify_ip = super::tls::parse_ip_literal(server_name);
-    let mut config = super::tls::build_quiche_config(cfg, verify_ip)?;
-    if let Some(mtu) = mtu_hint {
-        config.set_max_send_udp_payload_size(mtu);
-    }
+    let mut config = super::tls::build_quiche_config(cfg, verify_ip, mtu_hint)?;
     let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
     for b in &mut scid {
         *b = rand::random();

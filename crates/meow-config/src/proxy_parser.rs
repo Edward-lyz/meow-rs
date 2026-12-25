@@ -2504,7 +2504,20 @@ fn parse_anytls(
         )?,
         alpn,
     };
-    meow_proxy::AnytlsAdapter::new_with_options(name, server, port, password, &options, pool, udp)
+    let mut adapter = meow_proxy::AnytlsAdapter::new_with_options(
+        name, server, port, password, &options, pool, udp,
+    )?;
+    if let Some(value) = config
+        .get("handshake-race-delay-ms")
+        .filter(|v| !v.is_null())
+    {
+        // A second dial beyond the tunnel's five-second deadline cannot help.
+        let millis = value.as_u64().filter(|ms| *ms <= 5_000).ok_or_else(|| {
+            format!("anytls[{name}]: handshake-race-delay-ms must be an integer in 0..=5000")
+        })?;
+        adapter.set_handshake_race_delay(std::time::Duration::from_millis(millis));
+    }
+    Ok(adapter)
 }
 
 /// Refuse the AnyTLS options that change security properties and that the
