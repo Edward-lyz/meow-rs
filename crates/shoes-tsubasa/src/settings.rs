@@ -31,6 +31,10 @@ pub struct Settings {
     #[serde(alias = "max_rate")]
     pub max_rate: u64,
     pub adaptive_rate: bool,
+    pub probe_interval: u64,
+    pub handshake_paths: u8,
+    pub udp_copies: u8,
+    pub udp_copy_max: usize,
     #[serde(alias = "keepalive")]
     pub keep_alive: u64,
     #[serde(alias = "udp_enabled")]
@@ -66,6 +70,10 @@ impl Default for Settings {
             max_sessions: c.max_sessions,
             max_rate: c.max_rate,
             adaptive_rate: c.adaptive_rate,
+            probe_interval: c.probe_interval.as_secs(),
+            handshake_paths: c.handshake_paths,
+            udp_copies: c.udp_copies,
+            udp_copy_max: c.udp_copy_max,
             keep_alive: c.keepalive.as_secs(),
             udp: c.udp,
             fec: c.fec,
@@ -101,6 +109,10 @@ impl Settings {
             max_sessions: self.max_sessions,
             max_rate: self.max_rate,
             adaptive_rate: self.adaptive_rate,
+            probe_interval: Duration::from_secs(self.probe_interval),
+            handshake_paths: self.handshake_paths,
+            udp_copies: self.udp_copies,
+            udp_copy_max: self.udp_copy_max,
             keepalive: Duration::from_secs(self.keep_alive),
             udp: self.udp,
             fec: self.fec,

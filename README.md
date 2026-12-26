@@ -4,8 +4,10 @@
 
 # meow-rs
 
-This fork includes an opt-in [native Tsubasa v2 outbound](crates/shoes-tsubasa/README.md)
-with shared sessions and a filtered Linux receive path for PPPoE gateways.
+[Device builds](https://github.com/Edward-lyz/meow-rs/actions/workflows/devices.yml) include native [Tsubasa v2](crates/shoes-tsubasa/README.md),
+Hysteria 2 and AnyTLS. See the [device guide](ORACLE_TRANSPORT.md) for platform
+support, offline validation and rate history. Build from source with
+`cargo build --locked --release -p meow-app --bin meow --features tsubasa`.
 
 A high-performance Rust implementation of the [mihomo](https://github.com/MetaCubeX/mihomo) (Clash Meta) proxy kernel. Rule-based tunneling with support for multiple proxy protocols, transparent proxy, DNS snooping, a persistent logbook, a REST API, and a built-in web dashboard.
 

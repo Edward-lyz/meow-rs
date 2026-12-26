@@ -182,6 +182,11 @@ impl Receive {
                 }
             }
         }
+        // Redundant datagrams reuse the inner packet number. They are
+        // disposable, so duplicates need neither delivery nor a fresh ACK.
+        if frames.first() == Some(&packet::DGRAM) && (pn < self.next || self.above.contains(&pn)) {
+            return Ok(false);
+        }
         let hole = pn > self.largest + 1;
         let late = pn <= self.largest;
         self.largest = self.largest.max(pn);
@@ -422,6 +427,18 @@ impl Sent {
     }
 }
 
+// Spread copies across a short burst loss, leaving 30 ms of the v2
+// 50 ms lifetime for the local sender and downstream pacing queues.
+const COPY_DELAYS_MS: [u64; 3] = [4, 10, 20];
+const COPY_QUEUE: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Datagram {
+    pub expires: Instant,
+    number: u64,
+    extra: u8,
+}
+
 pub(crate) struct Transmit {
     pn: u64,
     sent: BTreeMap<u64, Sent>,
@@ -433,7 +450,13 @@ pub(crate) struct Transmit {
     fec: bool,
     min_repairs: usize,
     loss: f64,
-    pub out: VecDeque<(Bytes, Option<Instant>)>,
+    pub out: VecDeque<(Bytes, Option<Datagram>)>,
+    // Due times and packet numbers are increasing within each of the
+    // three FIFO queues. Bytes clones share the original immutable payload.
+    copies: [VecDeque<(Instant, Datagram, Bytes)>; 3],
+    // Keep only numbers and deadlines after the last copy leaves the queue.
+    // A later reliable packet may reach the receiver before that copy.
+    copy_flight: VecDeque<(u64, Instant)>,
     pub repairs: u64,
     pub retries: u64,
     next_retry: Option<Instant>,
@@ -453,6 +476,8 @@ impl Transmit {
             min_repairs,
             loss: 0.,
             out: VecDeque::new(),
+            copies: Default::default(),
+            copy_flight: VecDeque::new(),
             repairs: 0,
             retries: 0,
             next_retry: None,
@@ -478,16 +503,85 @@ impl Transmit {
         self.pn += 1;
         let mut pkt = BytesMut::with_capacity(1452);
         uv(&mut pkt, self.pn);
-        uv(
-            &mut pkt,
-            self.pn - self.sent.first_key_value().map_or(self.pn, |(&n, _)| n),
-        );
+        let mut oldest = self.sent.first_key_value().map_or(self.pn, |(&n, _)| n);
+        if !self.copy_flight.is_empty() {
+            let now = Instant::now();
+            while self
+                .copy_flight
+                .front()
+                .is_some_and(|&(_, until)| until <= now)
+            {
+                self.copy_flight.pop_front();
+            }
+            if let Some(&(number, _)) = self.copy_flight.front() {
+                oldest = oldest.min(number);
+            }
+        }
+        uv(&mut pkt, self.pn - oldest);
         pkt
     }
-    pub fn disposable(&mut self, payload: &[u8], expires: Option<Instant>) {
+    pub fn disposable(&mut self, payload: &[u8], opts: Option<(Instant, u8)>) {
         let mut out = self.head();
         out.extend_from_slice(payload);
-        self.out.push_back((out.freeze(), expires));
+        let meta = opts.map(|(expires, count)| Datagram {
+            expires,
+            number: self.pn,
+            extra: count.saturating_sub(1),
+        });
+        if let Some(d) = meta.filter(|d| d.extra > 0) {
+            // Reserve the number once per original. Under bursts merge
+            // into the newest range rather than dropping a live guard.
+            // This shares the queue bound and never retains the payload.
+            if self.copy_flight.len() == COPY_QUEUE
+                && let Some((_, until)) = self.copy_flight.back_mut()
+            {
+                *until = (*until).max(d.expires);
+            } else {
+                self.copy_flight.push_back((d.number, d.expires));
+            }
+        }
+        self.out.push_back((out.freeze(), meta));
+    }
+    pub fn sent_datagram(&mut self, mut meta: Datagram, packet: &Bytes, now: Instant) {
+        let extra = meta.extra as usize;
+        meta.extra = 0;
+        for (queue, ms) in self.copies.iter_mut().zip(COPY_DELAYS_MS).take(extra) {
+            let due = now + Duration::from_millis(ms);
+            if due >= meta.expires {
+                break;
+            }
+            if queue.len() >= COPY_QUEUE {
+                queue.pop_front();
+            }
+            queue.push_back((due, meta, packet.clone()));
+        }
+    }
+    pub fn copy_deadline(&self) -> Option<Instant> {
+        self.copies
+            .iter()
+            .filter_map(|q| q.front().map(|e| e.0))
+            .min()
+    }
+    pub fn ready_copy(&mut self, now: Instant) -> bool {
+        for queue in &mut self.copies {
+            while queue
+                .front()
+                .is_some_and(|(_, meta, _)| meta.expires <= now)
+            {
+                queue.pop_front();
+            }
+        }
+        let Some(queue) = self
+            .copies
+            .iter_mut()
+            .filter(|q| q.front().is_some_and(|e| e.0 <= now))
+            .min_by_key(|q| q[0].0)
+        else {
+            return false;
+        };
+        let (_, meta, packet) = queue.pop_front().expect("nonempty copy queue");
+        self.out.push_back((packet, Some(meta)));
+        true
     }
     fn append_parity(&mut self, first: u64, count: usize) {
         if count == 0 {

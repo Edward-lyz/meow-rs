@@ -1,0 +1,154 @@
+name: Meow device builds
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/config.toml'
+      - 'scripts/fetch-wintun.sh'
+      - '.github/workflows/devices.yml'
+      - 'ORACLE_TRANSPORT.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devices-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Static Linux builds also serve OpenWrt and NAS systems without glibc.
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up the repository toolchain
+        run: |
+          set -euo pipefail
+          toolchain=$(sed -nE 's/^channel = "([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          rustup target add --toolchain "$toolchain" "$TARGET"
+          echo "MEOW_VERSION_SUFFIX=-tsubasa+${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: device-${{ matrix.target }}-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
+
+      # Match the upstream BoringSSL cross-build toolchain in build.yml.
+      - uses: mlugg/setup-zig@v1
+        if: runner.os == 'Linux'
+        with:
+          version: 0.13.0
+
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cargo install --locked cargo-zigbuild --version 0.23.2
+          if [[ "$TARGET" == aarch64-* ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends qemu-user
+          fi
+
+      - name: Run the transport regression suite once
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: cargo test --locked -p shoes-tsubasa --lib
+
+      - name: Compile the full client with native Tsubasa
+        run: |
+          set -euo pipefail
+          build=build
+          if [[ "$RUNNER_OS" == Linux ]]; then build=zigbuild; fi
+          cargo "$build" --release --locked --target "$TARGET" -p meow-app --bin meow --features tsubasa
+
+      - name: Include the verified Wintun driver and license
+        if: runner.os == 'Windows'
+        run: bash scripts/fetch-wintun.sh --target "$TARGET" --outdir wintun
+
+      - name: Check the binary and package this device
+        run: |
+          set -euo pipefail
+          name="meow-${GITHUB_SHA:0:12}-$TARGET"
+          mkdir -p "$name" dist
+          exe=meow
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            exe=meow.exe
+            cp wintun/wintun.dll "$name/"
+            cp wintun/LICENSE.txt "$name/LICENSE.wintun.txt"
+          fi
+          cp "target/$TARGET/release/$exe" "$name/"
+          cp LICENSE ORACLE_TRANSPORT.md "$name/"
+          cp crates/shoes-tsubasa/LICENSE "$name/LICENSE.tsubasa"
+          cp crates/shoes-tsubasa/README.md "$name/TSUBASA.md"
+          printf '%s\n' "$GITHUB_SHA" > "$name/REVISION"
+          # This offline config is the documented loopback sample, never a real node.
+          sed -n '/^### Meow$/,/^## FakeTCP/{ /^mixed-port:/,/^  - MATCH,Tsubasa$/p; }' \
+            crates/shoes-tsubasa/README.md > "$name/tsubasa-loopback.yaml"
+          grep -q 'type: tsubasa' "$name/tsubasa-loopback.yaml"
+          run=("./$name/$exe")
+          if [[ "$TARGET" == aarch64-unknown-linux-musl ]]; then run=(qemu-aarch64 "./$name/$exe"); fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            file "$name/$exe" | grep -E 'static(ally linked|-pie linked)'
+          fi
+          arch=$(uname -m)
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            arch=arm64
+            if [[ "$TARGET" == x86_64-* ]]; then arch=x86_64; fi
+            lipo "$name/$exe" -verify_arch "$arch"
+          fi
+          # Intel cross-builds may run on Apple Silicon without Rosetta.
+          if [[ "$(uname -m)" == "$arch" ]]; then
+            "${run[@]}" -v | grep -F -- "$MEOW_VERSION_SUFFIX"
+            "${run[@]}" -t -d "$(mktemp -d)" -f "$PWD/$name/tsubasa-loopback.yaml"
+          fi
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath 'dist/$name.zip'"
+          else
+            tar -czf "dist/$name.tar.gz" "$name"
+          fi
+          cd dist
+          if command -v sha256sum >/dev/null; then
+            sha256sum meow-* > SHA256SUMS
+          else
+            shasum -a 256 meow-* > SHA256SUMS
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meow-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          # The binaries are already compressed. Keep CI storage short-lived.
+          compression-level: 0
+          retention-days: 14

@@ -30,8 +30,11 @@ Replace the sample password on both sides. For a public listener configure your 
     prefix: tls
     mtu: 1432
     udp: true
-    max-rate: 36000000
+    max-rate: 800000000
     adaptive-rate: true
+    probe-interval: 600
+    udp-copies: 4
+    udp-copy-max: 512
     fec: true
     fec-min: 6
 ```
@@ -51,8 +54,12 @@ proxies:
     prefix: tls
     mtu: 1432
     udp: true
-    max-rate: 36000000
+    max-rate: 45000000
     adaptive-rate: true
+    probe-interval: 600
+    handshake-paths: 2
+    udp-copies: 4
+    udp-copy-max: 512
     fec-min: 6
 rules:
   - MATCH,Tsubasa
@@ -77,12 +84,38 @@ On an affected PPPoE router, set `receive-interface: pppoe-wan` **only on the Me
 | `max-sessions` | 32 | Authenticated sessions per listening socket. |
 | `max-rate` | 100000000 | Per-session transmit budget in bits/s for data, parity and retries. Pure feedback, handshake and IP headers add overhead. |
 | `adaptive-rate` | false | Adjust the budget from delivery reports. Meow can replace persistently lossy sessions for new requests. |
+| `probe-interval` | 0 | Optional idle checks, in seconds. Both peers must opt in. Use 60–86400 with adaptive pacing or 0 for passive feedback only. |
+| `handshake-paths` | 1 | Client only. Set to 2 for two simultaneous authenticated handshakes on independent source ports. |
+| `udp-copies` | 1 | Total transmissions per eligible datagram, from 1 to 4. Configure each sender independently. |
+| `udp-copy-max` | 512 | Application payload threshold in bytes, from 1 to 1024. Larger UDP messages travel once. |
 | `keep-alive` | 15 | Idle keepalive interval in seconds. |
 | `fec` / `fec-min` | true / 2 | Adaptive stream repair and the requested minimum number of half-packet symbols. A 12-packet stripe needs two symbols per missing packet. Short stripes cap redundancy. |
 | `udp` | true | Allow datagram streams when the peer agrees. The default FakeTCP profile carries 1304 application bytes per datagram. |
 | `selective-ack` | true | Offer precise receipts to compatible peers. Disable to force stock TALLY feedback. |
 
-The optional controller starts at up to 24 Mbit/s and preserves up to 18 Mbit/s as a floor, always respecting a lower configured ceiling. The home link tests showed that dropping to 6 Mbit/s on a high-loss path extended stalls. Rate changes require a busy sender and a full feedback sample. Three poor windows of at least 256 packet numbers can trigger session replacement. The 20-second holdoff avoids repeated handshakes during a single noisy interval. A replacement does not replay application bytes or close existing streams.
+The sender starts at up to 60 Mbit/s and preserves an 18 Mbit/s floor, always respecting a lower configured ceiling. These are per-session rates. In the example the download ceiling leaves room for a faster path while the upload ceiling matches a 45 Mbit/s gateway shaper. Three poor windows of at least 256 packet numbers can trigger session replacement. The 20-second holdoff avoids repeated handshakes during a single noisy interval. A replacement does not replay application bytes or close existing streams.
+
+## Directional estimation and history
+
+Every sender estimates its own direction. Receiver clock deltas measure arrival rate independently of ACK compression. A qualified traffic window spans at least an estimated RTT (clamped to 120–500 ms), needs repeated pacing pressure, 48 packets, 32 KiB delivered and at least half a budget of data sent. Samples crossing idle periods are skipped. A growing RTT with weak delivery backs off toward measured throughput. Two successive declines in useful throughput can undo an unproductive increase even when gross delivery is rising.
+
+The live sender can react to congestion immediately. Reusing a traffic estimate on a future connection requires at least two consecutive qualified windows. When delivery falls below 65% of the offered rate without queue growth and loss stays below 15%, three consecutive underfilled windows are required. This keeps the tail of a short response from overwriting a good idle estimate. A clean path can grow by 25% per qualified window. An idle check with recent history offers up to 15% above the current budget, bounded by the configured ceiling.
+
+On a path with persistent random loss the sender can recover from the floor. Two samples must agree within four percentage points of loss, RTT must remain steady and at least 80% of the offered rate must arrive. The idle check can take half the tested increase when delivery covers 95% of the previous budget. The slower live growth step is 5% and requires useful payload to account for at least half the delivered rate. Queue growth, a sharp loss increase or a useful throughput regression can stop that step.
+
+The authenticated handshake offers field `0xf2` with value `shoes-rate/1`. Only a mutual agreement permits idle probes and the optional cumulative payload counter (field `0xf3`, eight bytes). This counter excludes parity and duplicate data. Old peers retain ordinary v2 feedback.
+
+When recent busy traffic has not refreshed the estimate, the sender can run an idle check on the selected path. The download and upload checks are staggered. Each sends at most 128 encrypted 1200-byte records (type 60, 150 KiB total before carrier overhead). The peer returns at most two short receipts (type 61) with the count and elapsed times. No request triggers a bulk reply. Probes yield immediately to data. Stale or insufficient results cannot change the estimate. A clean short sample is evidence up to the offered rate, not a measurement of the ISP's physical maximum.
+
+Set `TSUBASA_RATE_DIR` in the process environment to an absolute, private, writable directory to persist `rates-v1.json`. Keep state directories separate between processes. For a dynamic systemd user, set `StateDirectory=shoes-tsubasa`, `StateDirectoryMode=0700` and `Environment=TSUBASA_RATE_DIR=/var/lib/shoes-tsubasa`. On OpenWrt, choose persistent storage outside `/tmp`. Without this setting, learned rates stay in memory.
+
+The cache keys include direction, peer IP, service port, carrier, prefix, MTU and receive interface. A short hash substitutes for the address and no credentials are written. The 32-entry cache expires after six hours. Reconnects use the supported rate clamped to the current session limits. Probe and traffic samples include delivered rate, loss, RTT and the next safe startup budget. Only real traffic measures payload goodput. Writes are coalesced and atomically renamed on a blocking worker. Default write spacing is ten minutes, reduced for shorter configured probe periods, with a one-minute minimum. A process can restore the last flushed sample while newer estimates remain in memory. Corrupt or unavailable storage leaves pacing operational.
+
+## Path selection and small UDP messages
+
+Dual startup opens both sockets before waiting for answers. The client scores the authenticated response fragments using elapsed time plus 35 ms per percentage point of observed sequence gaps. Gaps include reordering. The first complete path waits up to 0, 140 or 650 ms for a better answer at 0–12%, 13–29% or at least 30% gaps. Only the selected path confirms the application phase and receives user bytes. The other socket is dropped and the provisional server session times out after 8 seconds. Reserve handshake capacity for concurrent dials. UDP hosts that supply preconfigured sockets should use `connect_udp_with` so each path gets identical socket protection.
+
+Eligible UDP packets share one stream packet number across copies. Each emission gets a new authenticated outer counter. The receiver discards duplicate numbers before application delivery. Additional sends are spaced by 4, 10 and 20 ms from the first transmission to spread burst loss. Each queue holds at most 64 entries. The normal rate budget and the original 50 ms expiry also cover duplicates. Four copies can approach four times the wire traffic for a workload of small packets.
 
 ## Native selective receipts
 

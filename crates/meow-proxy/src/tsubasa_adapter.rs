@@ -104,9 +104,12 @@ impl TsubasaAdapter {
             .ok_or_else(|| io::Error::other("no suitable address for Tsubasa endpoint"))?;
         match cfg.carrier {
             Carrier::Udp => {
-                let socket = bind_udp_for_peer(peer.ip()).await?;
-                enlarge_udp_recv_buffer(&socket);
-                shoes_tsubasa::connect_udp(socket, peer, cfg).await
+                shoes_tsubasa::connect_udp_with(peer, cfg, || async {
+                    let socket = bind_udp_for_peer(peer.ip()).await?;
+                    enlarge_udp_recv_buffer(&socket);
+                    Ok(socket)
+                })
+                .await
             }
             Carrier::FakeTcp => shoes_tsubasa::connect(peer, cfg).await,
         }

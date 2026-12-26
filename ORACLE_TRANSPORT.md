@@ -1,6 +1,27 @@
 # 家庭链路上的连接恢复
 
-基于 Meow v0.33.3，沿用原有 AnyTLS 和 Hysteria 2 服务器、认证方式及报文格式。
+基于上游 [Meow v0.33.3](https://github.com/meow-rs/meow-rs/tree/v0.33.3)。本仓库的设备包使用原生 Rust Tsubasa，保留 AnyTLS 和 Hysteria 2。
+
+## 设备包
+
+主分支的设备构建可以在 Actions 中手动触发，相关源码更新时也会执行。选择匹配 CPU 和操作系统的压缩包，用随附的 SHA256SUMS 校验，解压后运行 `./meow -v` 核对提交号。Windows 使用 `.\meow.exe`。
+
+| 设备 | 包名结尾 | 可用传输 |
+|---|---|---|
+| ARM64 Linux 路由器 | `aarch64-unknown-linux-musl` | Tsubasa FakeTCP、Tsubasa UDP、HY2、AnyTLS |
+| x86_64 Linux NAS 或 PC | `x86_64-unknown-linux-musl` | 同上 |
+| Apple Silicon 或 Intel Mac | `aarch64-apple-darwin` 或 `x86_64-apple-darwin` | Tsubasa UDP、HY2、AnyTLS |
+| Windows x64 | `x86_64-pc-windows-msvc` | Tsubasa UDP、HY2、AnyTLS |
+
+用 `./meow -t -d . -f tsubasa-loopback.yaml` 离线验证配置解析。示例仅连接本机测试端口，运行时请使用自己的私有配置。用 `./meow -d . -f config.yaml` 启动客户端。Windows 使用 TUN 时保留同目录的 wintun.dll。
+
+## Tsubasa
+
+两端的承载必须一致。使用 Linux FakeTCP 节点时选择 `carrier: faketcp` 和 IPv4，进程需要原始套接字权限，默认规则管理还需网络管理权限及 iptables。只有 PPPoE 需要时才按实际网卡设置 `receive-interface`。macOS 和 Windows 直接连服务器时，使用 HY2 或 AnyTLS，或配合专门的 Tsubasa UDP 服务端。走家庭透明代理时由网关负责 FakeTCP。
+
+普通会话可用 `handshake-paths: 2` 让两次握手择优，只在胜出的会话发送业务。设置 `adaptive-rate: true`，并按实际发送方向配置 `max-rate`（bit/s）。`probe-interval: 600` 允许空闲时每十分钟探测，游戏会话建议设为 0。小数据报可以设置 `udp-copies: 4` 和 `udp-copy-max: 512`，四份都计入预算。
+
+要跨进程重启保留学习记录，为每个客户端进程指定独立、可写的私有绝对路径 `TSUBASA_RATE_DIR`，原子更新的 `rates-v1.json` 会保存在该目录下。默认只在内存中学习。完整参数见源码中的 `crates/shoes-tsubasa/README.md` 或安装包中的 `TSUBASA.md`。
 
 ## AnyTLS
 
