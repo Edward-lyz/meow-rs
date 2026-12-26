@@ -19,6 +19,54 @@ fn proxy_config(yaml: &str) -> HashMap<String, serde_json::Value> {
     serde_saphyr::from_str(yaml).unwrap()
 }
 
+#[cfg(feature = "tsubasa")]
+#[test]
+fn tsubasa_parses_ipv6_and_shared_transport_options() {
+    let node = proxy_config(&format!(
+        "name: edge\ntype: tsubasa\nserver: '[::1]'\nport: '443'\npsk: '{}'\n\
+         transport: udp\nudp: false\nmax-streams: 4\nkeep-alive: 10\nip-version: ipv6",
+        "ab".repeat(32)
+    ));
+    let proxy = parse_proxy(&node).unwrap();
+    assert_eq!(proxy.adapter_type(), AdapterType::Tsubasa);
+    assert_eq!(proxy.addr(), "[::1]:443");
+    assert!(!proxy.support_udp());
+    for empty in [
+        serde_json::Value::Null,
+        serde_json::Value::String(String::new()),
+    ] {
+        let mut direct = node.clone();
+        direct.insert("dialer-proxy".into(), empty);
+        assert!(parse_proxy(&direct).is_ok());
+    }
+}
+
+#[cfg(feature = "tsubasa")]
+#[test]
+fn tsubasa_invalid_options_never_expose_secret_values() {
+    for fields in [
+        "psk: private-value",
+        "password: private-value\npsk: other-private-value",
+        "password: private-value\nmtu: private-value",
+        "password: private-value\ndialer-proxy: hop",
+        "password: private-value\ndialer-proxy: 123",
+    ] {
+        let node = proxy_config(&format!(
+            "name: edge\ntype: tsubasa\nserver: localhost\nport: 443\n{fields}"
+        ));
+        let error = parse_proxy(&node).err().expect("invalid node accepted");
+        assert!(!error.contains("private-value"));
+    }
+}
+
+#[cfg(not(feature = "tsubasa"))]
+#[test]
+fn tsubasa_disabled_names_opt_in_feature() {
+    let node = proxy_config("name: edge\ntype: tsubasa");
+    let error = parse_proxy(&node).err().expect("feature compiled out");
+    assert!(error.contains("--features tsubasa"));
+}
+
 // ── masque node parsing (issue #1043, spec section 2) ────────────
 
 /// Throwaway loopback-test key material — generated with openssl for

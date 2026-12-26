@@ -4,6 +4,9 @@
 
 # meow-rs
 
+This fork includes an opt-in [native Tsubasa v2 outbound](crates/shoes-tsubasa/README.md)
+with shared sessions and a filtered Linux receive path for PPPoE gateways.
+
 A high-performance Rust implementation of the [mihomo](https://github.com/MetaCubeX/mihomo) (Clash Meta) proxy kernel. Rule-based tunneling with support for multiple proxy protocols, transparent proxy, DNS snooping, a persistent logbook, a REST API, and a built-in web dashboard.
 
 Beyond mihomo, meow keeps [`dialer-proxy` chains](#dialer-proxy-chains) working when a member of the dialer group can pass its URL test but not reach the chained server, and keeps a [logbook](#logbook) of what the engine did (reloads, provider failures, crashes, chained nodes going down) that survives restarts.

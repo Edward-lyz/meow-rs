@@ -65,6 +65,7 @@ anytls = ["dep:meow-anytls", "dep:hex"]
 # `meow-transport/datagram` provides `SocketIo` — the injected
 # `dialer-proxy` UDP endpoint the QUIC driver can run on.
 hysteria2 = ["dep:quiche", "dep:boring", "dep:blake2", "dep:hex", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
+tsubasa = ["dep:shoes-tsubasa","dep:tokio-util"]
 # TrustTunnel H2 client outbound; opt-in pending upstream profile review (#727).
 trusttunnel = ["dep:h2", "dep:tokio-util"]
 # The HTTP/3 transport for that outbound (`quic: true`). Rides quiche on the
@@ -122,6 +123,7 @@ wireguard = [
 ]
 
 [dependencies]
+shoes-tsubasa = {path="../shoes-tsubasa", optional=true}
 meow-common = { workspace = true }
 meow-dns = { workspace = true }
 meow-transport = { workspace = true, features = ["tls", "ws"] }

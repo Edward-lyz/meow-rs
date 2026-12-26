@@ -841,6 +841,7 @@ pub(crate) fn static_placeholder_adapter_type(
         "socks5" => AdapterType::Socks5,
         "anytls" => AdapterType::Anytls,
         "hysteria2" => AdapterType::Hysteria2,
+        "tsubasa" => AdapterType::Tsubasa,
         "vmess" => AdapterType::Vmess,
         "snell" => AdapterType::Snell,
         "wireguard" | "WireGuard" => AdapterType::WireGuard,
@@ -1302,6 +1303,43 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
                     .dialing_through(config, dialer),
             ))
         }
+        #[cfg(feature = "tsubasa")]
+        "tsubasa" => {
+            if dialer.is_proxy()
+                || config
+                    .get("dialer-proxy")
+                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+            {
+                return Err("Tsubasa requires a direct transport socket".into());
+            }
+            let server = config
+                .get("server")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or("Tsubasa requires a server")?;
+            let port = required_port(config, "tsubasa")?;
+            // Borrow values so we don't clone the PSK into a temporary JSON object.
+            let fields = config.iter().filter_map(|(k, v)| match k.as_str() {
+                "name" | "type" | "server" | "port" | "ip-version" | "routing-mark"
+                | "interface-name" | "tfo" | "mptcp" | "dialer-proxy" => None,
+                key => Some((key, v)),
+            });
+            let fields = serde::de::value::MapDeserializer::<_, serde_json::Error>::new(fields);
+            let options: meow_proxy::TsubasaOptions = serde::Deserialize::deserialize(fields)
+                .map_err(|_| format!("tsubasa[{name}]: invalid transport options"))?;
+            if options.carrier == meow_proxy::tsubasa_adapter::Carrier::FakeTcp
+                && ["interface-name", "routing-mark"]
+                    .iter()
+                    .any(|key| config.contains_key(*key))
+            {
+                return Err("Tsubasa FakeTCP uses the system IPv4 route".into());
+            }
+            let adapter = meow_proxy::TsubasaAdapter::new(name, server, port, options)
+                .map_err(|e| format!("tsubasa[{name}]: {e}"))?;
+            Ok(Arc::new(
+                WrappedProxy::new(Box::new(adapter)).with_node_dialer_opts(node_opts),
+            ))
+        }
         #[cfg(feature = "vmess")]
         "vmess" => {
             let adapter = parse_vmess(name, config, dialer, global_client_fingerprint)?;
@@ -1366,6 +1404,10 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
         #[cfg(not(feature = "hysteria2"))]
         "hysteria2" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
             "hysteria2",
+        ))),
+        #[cfg(not(feature = "tsubasa"))]
+        "tsubasa" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "tsubasa",
         ))),
         #[cfg(not(feature = "vmess"))]
         "vmess" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
@@ -1678,12 +1720,17 @@ fn reject_unthreaded_dialer(
     feature = "vless",
     feature = "anytls",
     feature = "hysteria2",
+    feature = "tsubasa",
+    feature = "masque",
     feature = "vmess",
     feature = "snell",
     feature = "trusttunnel",
     feature = "wireguard"
 )))]
 fn feature_gated_proxy_type(proxy_type: &str) -> String {
+    if proxy_type == "tsubasa" {
+        return "proxy type 'tsubasa' is not compiled into this build; rebuild with `--features tsubasa`".into();
+    }
     if proxy_type == "trusttunnel" {
         return "proxy type 'trusttunnel' is not compiled into this build; rebuild with `--features trusttunnel` (the protocol is opt-in and excluded from full)".into();
     }
