@@ -588,6 +588,29 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         1,
         "anytls server side; meow only runs it in tests",
     ),
+    // Vendored Tsubasa. Normal Meow UDP dials supply protected sockets to
+    // connect_udp_with. Linux FakeTCP is direct-only: the adapter rejects
+    // effective interface pins and routing marks before opening any fd.
+    // OpenHarmony also reports Linux but is rejected by the constructor.
+    (
+        "crates/shoes-tsubasa/src/wire.rs",
+        "UdpSocket::bind(",
+        1,
+        "standalone Shoes UDP bind; Meow's UDP adapter injects bind_udp_for_peer instead",
+    ),
+    (
+        "crates/shoes-tsubasa/src/fake.rs",
+        "UdpSocket::bind(",
+        1,
+        "Linux FakeTCP source-address lookup; no UDP traffic is sent on this socket",
+    ),
+    (
+        "crates/shoes-tsubasa/src/fake.rs",
+        "Socket::new(",
+        3,
+        "Linux packet receive, TCP port reservation and direct raw carrier; see \
+         faketcp_rejects_effective_route_constraints_before_dial in tsubasa_adapter.rs",
+    ),
     // Not outbound: inbound listeners and client-facing reply sockets.
     (
         "crates/meow-dns/src/client.rs",

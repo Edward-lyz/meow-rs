@@ -395,6 +395,9 @@ jobs:
       - name: UDP routing regression (SOCKS5, Shadowsocks, TUN)
         run: cargo nextest run -p meow-listener --all-features --lib udp_port_53 --retries 2 --no-fail-fast
 
+      - name: Tsubasa socket policy and transport reuse
+        run: cargo nextest run --locked -p meow-proxy --features tsubasa --lib tsubasa_adapter::tests --no-fail-fast
+
       # Kept as its own step: MIHOMO_REQUIRE_INTEGRATION_BINS flips *every*
       # suite that probes for external binaries from skip to fail (e.g.
       # vless_integration probes for xray, which is not installed here), so

@@ -54,6 +54,14 @@ struct Session {
 
 impl TsubasaAdapter {
     pub fn new(name: &str, server: &str, port: u16, options: TsubasaOptions) -> io::Result<Self> {
+        // OpenHarmony also reports target_os=linux but requires per-fd VPN
+        // protection. Only the injected UDP factory can satisfy that policy.
+        if cfg!(target_env = "ohos") && options.carrier == Carrier::FakeTcp {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Tsubasa FakeTCP cannot protect raw sockets on OpenHarmony",
+            ));
+        }
         options.validate()?;
         if options.external_rst_rule {
             return Err(io::Error::other("external-rst-rule is a server option"));
@@ -522,14 +530,27 @@ mod tests {
     async fn faketcp_rejects_effective_route_constraints_before_dial() {
         let mut settings = options();
         settings.carrier = Carrier::FakeTcp;
-        let adapter = TsubasaAdapter::new("node", "127.0.0.1", 443, settings).unwrap();
-        let opts = meow_common::DialerOpts {
-            routing_mark: Some(123),
-            ..Default::default()
-        };
-        let result = meow_common::dialer_opts_scope(opts, adapter.client()).await;
-        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Unsupported);
-        assert!(adapter.config.get().is_none());
+        let adapter = TsubasaAdapter::new("node", "127.0.0.1", 443, settings);
+        if cfg!(target_env = "ohos") {
+            assert_eq!(adapter.err().unwrap().kind(), io::ErrorKind::Unsupported);
+            return;
+        }
+        let adapter = adapter.unwrap();
+        // Both constraints must fail before binding the direct-only carrier.
+        for opts in [
+            meow_common::DialerOpts {
+                routing_mark: Some(123),
+                ..Default::default()
+            },
+            meow_common::DialerOpts {
+                interface_name: Some("test-interface".into()),
+                ..Default::default()
+            },
+        ] {
+            let result = meow_common::dialer_opts_scope(opts, adapter.client()).await;
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Unsupported);
+            assert!(adapter.config.get().is_none());
+        }
     }
 
     #[tokio::test]
