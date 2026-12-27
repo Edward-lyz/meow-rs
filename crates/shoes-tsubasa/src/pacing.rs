@@ -9,6 +9,7 @@ const FLOOR: u64 = 18_000_000;
 #[derive(Clone, Copy)]
 pub(crate) struct Feedback {
     pub number: u64,
+    pub sampled_rtt: Option<Duration>,
     pub delivered: u64,
     pub bytes: u64,
     pub micros: u64,
@@ -25,7 +26,9 @@ pub(crate) struct Budget {
     sustained: u8,
     underfilled: u8,
     min_rtt: Duration,
+    measured_delay: bool,
     min_at: Instant,
+    last_early_cut: Option<Instant>,
     last_log: Option<Instant>,
     last_observed: Option<Instant>,
     history: Option<History>,
@@ -49,7 +52,9 @@ impl Budget {
             sustained: 0,
             underfilled: 0,
             min_rtt: Duration::MAX,
+            measured_delay: false,
             min_at: Instant::now(),
+            last_early_cut: None,
             last_log: None,
             last_observed: None,
             history: None,
@@ -123,6 +128,16 @@ impl Budget {
         if !self.adaptive {
             return;
         }
+        // Small responses reveal propagation time even when they cannot
+        // measure capacity. Otherwise the first saturated window on the
+        // 250 ms path can incorrectly establish a 370 ms queue as normal.
+        if let Some(sample) = now.sampled_rtt {
+            if sample < self.min_rtt || self.min_at.elapsed() > Duration::from_secs(600) {
+                self.min_rtt = sample;
+                self.min_at = Instant::now();
+            }
+            self.measured_delay = true;
+        }
         let Some(prev) = self.previous else {
             self.reset_window();
             self.previous = Some(now);
@@ -139,6 +154,42 @@ impl Budget {
         let span = now.number - prev.number;
         let period = rtt.clamp(Duration::from_millis(120), Duration::from_millis(500));
         if us < period.as_micros() as u64 {
+            // Do not let the first full RTT at 60 Mbps fill a 42 Mbps
+            // access queue. A quarter-window is enough for a provisional
+            // cut only if both a fresh RTT and the smoothed RTT have risen,
+            // the sender is backlogged and at least 64 KiB has arrived.
+            // Never learn a startup rate from this short interval.
+            let received = now.bytes - prev.bytes;
+            if us >= period.as_micros() as u64 / 4
+                && span >= 48
+                && received >= 65_536
+                && self.limited >= 2
+                && self.sent >= self.target * us / 16_000_000
+                && self.target > FLOOR
+                && self
+                    .last_early_cut
+                    .is_none_or(|t| t.elapsed() >= period * 2)
+                && now.sampled_rtt.is_some_and(|d| {
+                    d > self.min_rtt + self.min_rtt / 10 + Duration::from_millis(8)
+                })
+                && rtt > self.min_rtt + self.min_rtt / 12
+            {
+                let observed = received.saturating_mul(8_000_000) / us;
+                if (self.target / 2..self.target * 9 / 10).contains(&observed) {
+                    let before = self.target;
+                    self.target = observed.max(before * 2 / 3).max(FLOOR);
+                    self.last_early_cut = Some(Instant::now());
+                    self.reset_window();
+                    self.previous = Some(now);
+                    tracing::debug!(
+                        from_bps = before,
+                        to_bps = self.target,
+                        baseline_ms = self.min_rtt.as_millis() as u64,
+                        rtt_ms = rtt.as_millis() as u64,
+                        "Tsubasa early queue response"
+                    );
+                }
+            }
             return;
         }
         self.previous = Some(now);
@@ -200,11 +251,20 @@ impl Budget {
     ) {
         let now = Instant::now();
         let rtt = rtt.clamp(Duration::from_millis(1), Duration::from_secs(5));
-        if rtt < self.min_rtt || self.min_at.elapsed() > Duration::from_secs(600) {
+        if ((!self.measured_delay || source == Source::Probe) && rtt < self.min_rtt)
+            || self.min_at.elapsed() > Duration::from_secs(600)
+        {
             self.min_rtt = rtt;
             self.min_at = now;
         }
-        let queued = rtt > self.min_rtt + self.min_rtt / 3 + Duration::from_millis(10);
+        // A 20% margin plus the ACK timer allows WAN jitter while catching
+        // a persistent queue before it adds another 100 ms to the path.
+        let margin = if self.measured_delay {
+            self.min_rtt / 5 + Duration::from_millis(8)
+        } else {
+            self.min_rtt / 3 + Duration::from_millis(10)
+        };
+        let queued = rtt > self.min_rtt + margin;
         let ratio = delivery.saturating_mul(100) / offer;
         let before = self.target;
         let floor = self.ceiling.min(FLOOR);
@@ -257,6 +317,30 @@ impl Budget {
                 self.weak = 0;
             }
         }
+        // Two routes behind the same home NAT measured ~175 and ~240 ms.
+        // After a new handshake, a low cached rate for the lossy route
+        // can strand the healthy one. Require two busy windows, a material
+        // RTT shift and at least ten points of loss improvement. Only the
+        // first estimate may test a doubling, capped by normal cold start.
+        // The cache below still records no more than the confirmed offer.
+        let route_reprobe = source == Source::Traffic
+            && self.measured_delay
+            && self.last_observed.is_none()
+            && self.sustained >= 2
+            && !queued
+            && self.last_early_cut.is_none()
+            && ratio >= 75
+            && loss < 150
+            && useful != Some(0)
+            && before < START.min(self.ceiling)
+            && self.stable.is_some_and(|old| {
+                old.safe_bps <= START / 2
+                    && old.loss_permille >= 230
+                    && old.loss_permille >= loss + 100
+                    && (self.min_rtt.as_micros() as u64).abs_diff(old.rtt_us)
+                        >= (old.rtt_us / 6).max(25_000)
+                    && unix_time().saturating_sub(old.updated_unix) < crate::history::TTL
+            });
         // Do not treat every lost packet as congestion. With no growing
         // queue and stable useful delivery, let FEC absorb random loss.
         let decision = if loss >= 250 && ratio < 72 {
@@ -288,6 +372,9 @@ impl Budget {
             } else {
                 before
             }
+        } else if route_reprobe {
+            self.weak = 0;
+            (before * 2).min(START)
         } else if !queued && loss < 40 && ratio >= 85 {
             before * 5 / 4
         } else if !queued && loss <= 100 && ratio >= 77 {
@@ -356,7 +443,8 @@ impl Budget {
         {
             self.last_log = Some(now);
             tracing::info!(?source,from_bps=before,to_bps=self.target,delivered_bps=delivery,
-                goodput_bps=?useful,loss_permille=loss,rtt_ms=rtt.as_millis()as u64,cached_bps=safe,"Tsubasa wire budget");
+                goodput_bps=?useful,loss_permille=loss,rtt_ms=rtt.as_millis()as u64,
+                baseline_ms=self.min_rtt.as_millis()as u64,queued,route_reprobe,cached_bps=safe,"Tsubasa wire budget");
         }
     }
 }
@@ -371,6 +459,7 @@ mod tests {
         b.observe(
             Feedback {
                 number: 0,
+                sampled_rtt: None,
                 delivered: 0,
                 bytes: 0,
                 micros: 1,
@@ -383,6 +472,7 @@ mod tests {
         b.observe(
             Feedback {
                 number: 240,
+                sampled_rtt: Some(rtt),
                 delivered: 150,
                 bytes: 90_000,
                 micros: 600_001,
@@ -391,6 +481,7 @@ mod tests {
             rtt,
         );
         assert_eq!(b.target, 60_000_000);
+        assert_eq!(b.min_rtt, rtt);
         assert!(b.stable.is_none());
     }
     #[test]
@@ -581,6 +672,7 @@ mod tests {
         let mut p = Budget::new(40_000_000, true);
         let mut a = Feedback {
             number: 1,
+            sampled_rtt: Some(Duration::from_millis(200)),
             useful: None,
             delivered: 1,
             bytes: 1200,

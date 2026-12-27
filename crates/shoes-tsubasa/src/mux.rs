@@ -251,6 +251,8 @@ impl Mux {
         if cfg.selective_ack {
             rx.enable_selective();
             tx.enable_selective();
+            rx.whole = cfg.packet_fec;
+            tx.whole = cfg.packet_fec;
         }
         Self {
             peer,
@@ -562,7 +564,9 @@ impl Mux {
         while !r.0.is_empty() {
             match Frame::parse(&mut r)? {
                 Frame::Member(ix, back) => {
-                    if back >= pn {
+                    if back >= pn
+                        || (self.rx.whole && (ix >= crate::stripes::WIDE || back != ix as u64))
+                    {
                         return Err(invalid("bad stripe back-pointer"));
                     }
                     if !rebuilt {
@@ -571,8 +575,8 @@ impl Mux {
                                 .member(pn - back, ix, Bytes::copy_from_slice(body), now)?;
                     }
                 }
-                Frame::Repair(first, span, k, seed, symbol) => {
-                    if rebuilt || first + span >= pn || !r.0.is_empty() {
+                Frame::Repair(first, span, k, seed, symbol, whole) => {
+                    if rebuilt || whole != self.rx.whole || first + span >= pn || !r.0.is_empty() {
                         return Err(invalid("bad repair position"));
                     }
                     recovered = self.rx.repair(first, span, k, seed, symbol, now)?;
@@ -639,7 +643,11 @@ impl Mux {
             return Some((b, None));
         }
         let start = self.cursor;
-        let max_data = self.max_packet.saturating_sub(60);
+        // Whole-packet coding carries the source header inside the repair.
+        // Reserve its header too, including long packet and offset varints.
+        let max_data = self
+            .max_packet
+            .saturating_sub(if self.tx.whole { 80 } else { 60 });
         for (&id, s) in self.streams.range_mut((start + 1)..) {
             let Some(pipe) = &s.pipe else { continue };
             if s.fin {
@@ -712,8 +720,15 @@ impl Mux {
         if (!self.writable && self.controls.is_empty()) || self.tx.pressure() {
             return;
         }
-        let mut pieces = Vec::with_capacity(BLOCK);
-        for _ in 0..BLOCK {
+        // Drain only data that is already ready. A short request does not
+        // wait for a coding group to fill.
+        let width = if self.tx.wide {
+            crate::stripes::WIDE
+        } else {
+            BLOCK
+        };
+        let mut pieces = Vec::with_capacity(width);
+        for _ in 0..width {
             let Some((b, expires)) = self.piece(now) else {
                 self.writable = false;
                 break;

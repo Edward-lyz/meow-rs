@@ -487,6 +487,7 @@ fn known_node_keys(proxy_type: &str) -> Option<&'static [&'static str]> {
             "carrier",
             "receive-interface",
             "selective-ack",
+            "packet-fec",
             "handshake-paths",
             "udp-copies",
             "udp-copy-max",

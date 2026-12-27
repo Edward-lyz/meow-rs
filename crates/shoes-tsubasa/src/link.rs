@@ -174,6 +174,7 @@ impl Link {
                     self.budget.observe(
                         crate::pacing::Feedback {
                             number: pn,
+                            sampled_rtt: mux.tx.sampled_rtt.take(),
                             delivered: count,
                             useful: useful.take(),
                             bytes: u64::from_be_bytes(v[17..25].try_into().unwrap()),

@@ -111,11 +111,14 @@ jobs:
           cp LICENSE ORACLE_TRANSPORT.md "$name/"
           cp crates/shoes-tsubasa/LICENSE "$name/LICENSE.tsubasa"
           cp crates/shoes-tsubasa/README.md "$name/TSUBASA.md"
+          mkdir -p "$name/examples"
+          cp crates/shoes-tsubasa/examples/r1-*.yaml "$name/examples/"
           printf '%s\n' "$GITHUB_SHA" > "$name/REVISION"
           # This offline config is the documented loopback sample, never a real node.
           sed -n '/^### Meow$/,/^## FakeTCP/{ /^mixed-port:/,/^  - MATCH,Tsubasa$/p; }' \
             crates/shoes-tsubasa/README.md > "$name/tsubasa-loopback.yaml"
           grep -q 'type: tsubasa' "$name/tsubasa-loopback.yaml"
+          grep -q 'packet-fec: true' "$name/tsubasa-loopback.yaml"
           run=("./$name/$exe")
           if [[ "$TARGET" == aarch64-unknown-linux-musl ]]; then run=(qemu-aarch64 "./$name/$exe"); fi
           if [[ "$RUNNER_OS" == Linux ]]; then

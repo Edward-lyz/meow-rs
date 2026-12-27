@@ -87,6 +87,7 @@ impl Path {
                 config.udp,
                 config.selective_ack,
                 !config.probe_interval.is_zero(),
+                config.packet_fec && config.fec,
             );
             self.send(&p).await?;
             outstanding.push(i);
@@ -238,29 +239,67 @@ where
         }
         // Run both handshakes immediately in this task. Dropping the losing
         // future also releases its socket and port-scoped firewall rule.
-        let a = dial(bind());
-        let b = dial(bind());
-        tokio::pin!(a, b);
-        let (first, second) = tokio::select! {
-            result=&mut a=>(result,b),
-            result=&mut b=>(result,a),
+        let start = Instant::now();
+        let recover = config.carrier == crate::Carrier::FakeTcp
+            && config.packet_fec
+            && config.fec
+            && config.selective_ack
+            && config.adaptive_rate;
+        let mut renewed = false;
+        let mut winner = {
+            let a = dial(bind());
+            let b = dial(bind());
+            tokio::pin!(a, b);
+            let (first, second) = loop {
+                tokio::select! {
+                    // Poll both handshakes before the timer. A ready socket
+                    // must not be replaced on the renewal deadline.
+                    biased;
+                    result=&mut a=>break (result,b),
+                    result=&mut b=>break (result,a),
+                    // Three normal 250 ms flights plus two margins. Keep
+                    // one candidate alive while replacing a stalled socket.
+                    _=tokio::time::sleep(Duration::from_millis(1250)), if recover && !renewed => {
+                        renewed = true;
+                        a.as_mut().set(dial(bind()));
+                    }
+                }
+            };
+            if let Ok(first) = first {
+                let grace = match first.gaps {
+                    0..=12 => 0,
+                    13..=29 => 140,
+                    _ => 650,
+                };
+                match tokio::time::timeout(Duration::from_millis(grace), second).await {
+                    Ok(Ok(other)) if other.score() < first.score() => other,
+                    _ => first,
+                }
+            } else {
+                second.await?
+            }
         };
-        let Ok(first) = first else {
-            return second.await;
-        };
-        // A clean path needs no extra wait. A few gaps permit a short
-        // comparison. For >=30% gaps allow up to two long WAN rounds.
-        let grace = match first.gaps {
-            0..=12 => 0,
-            13..=29 => 140,
-            _ => 650,
-        };
-        let winner = match tokio::time::timeout(Duration::from_millis(grace), second).await {
-            Ok(Ok(other)) if other.score() < first.score() => other,
-            _ => first,
-        };
+        // A completed path with >=30% gaps can cost seconds on the first
+        // object. If the two original sockets leave only a poor candidate,
+        // spend the unused replacement once. Reserve one second of Meow's
+        // five-second admission deadline for opening the actual stream.
+        if recover && !renewed && winner.gaps >= 30 {
+            let remaining = Duration::from_secs(4)
+                .saturating_sub(start.elapsed())
+                .min(Duration::from_millis(1100));
+            if remaining >= Duration::from_millis(500) {
+                renewed = true;
+                if let Ok(Ok(other)) = tokio::time::timeout(remaining, dial(bind())).await
+                    && other.gaps < winner.gaps
+                    && other.score() < winner.score()
+                {
+                    winner = other;
+                }
+            }
+        }
         tracing::info!(
-            elapsed_ms = winner.elapsed.as_millis() as u64,
+            elapsed_ms = start.elapsed().as_millis() as u64,
+            renewed,
             handshake_gap_pct = winner.gaps,
             "Tsubasa path selected"
         );
@@ -383,6 +422,7 @@ async fn dispatch(wire: Arc<Wire>, cfg: Config, accept: mpsc::Sender<Incoming>) 
             cfg.udp,
             cfg.selective_ack,
             !cfg.probe_interval.is_zero(),
+            cfg.packet_fec && cfg.fec,
         ) else {
             continue;
         };
@@ -399,6 +439,13 @@ async fn dispatch(wire: Arc<Wire>, cfg: Config, accept: mpsc::Sender<Incoming>) 
         };
         if path.send(&reply).await.is_err() {
             continue;
+        }
+        // Cover a lost server greeting on the high-loss FakeTCP route.
+        // Only a verified, fresh hello reaches here. Repeat its existing
+        // reply, never a stream or a new session.
+        if cfg.carrier == crate::Carrier::FakeTcp && cfg.packet_fec && cfg.fec && session.selective
+        {
+            let _ = path.send(&reply).await;
         }
         let (tx, rx) = mpsc::channel(256);
         sessions.insert(sid, (from, tx));
@@ -444,13 +491,23 @@ async fn run(
         cfg.probe_interval = Duration::ZERO;
     }
     let server = accept.is_some();
-    let mut initialize_rate = cfg.adaptive_rate;
+    // An older SACK client can still use larger standard v2 stripes.
+    // The new repair frame always requires the authenticated echo.
+    let wide = session.packet_fec || (server && cfg.packet_fec && cfg.fec && session.selective);
+    cfg.packet_fec = session.packet_fec;
+    let mut first_confirmed = true;
     let mut survey: Option<crate::survey::Survey> = None;
     let max_plain = cfg.wire_size() - path.envelope.overhead() - OVERHEAD;
     let mut link = Link::new(max_plain, &cfg);
     let mut wire = Vec::with_capacity(cfg.wire_size());
     let mut exchange = accept.is_some().then(ServerExchange::new);
     let mut mux = Mux::new(path.peer, &cfg, accept, max_plain - 7);
+    mux.tx.wide = wide;
+    if wide {
+        // Start near the home link's observed median until the first
+        // authenticated delivery sample arrives.
+        mux.tx.loss = 0.09;
+    }
     let mut rx = [0; MAX_PACKET];
     let start = Instant::now();
     let mut last_recv = start;
@@ -465,6 +522,7 @@ async fn run(
     let mut maintain_at = start;
     let mut drain_until = None;
     let mut copy_turn = true;
+    let mut last_repair = (start, 0u64, 0u64, 0u64);
     loop {
         let now = Instant::now();
         if exchange.is_some() && now >= start + HANDSHAKE {
@@ -481,23 +539,49 @@ async fn run(
         if exchange.is_none() {
             // Only the winning, confirmed session can sample or touch the
             // cache. The other provisional handshake consumes no disk I/O.
-            if initialize_rate {
-                initialize_rate = false;
-                let port = if server {
-                    path.wire.addr()?.port()
-                } else {
-                    path.peer.port()
-                };
-                link.budget
-                    .attach(crate::history::History::open(&cfg, path.peer, port, server).await);
-                if session.survey {
-                    survey = Some(crate::survey::Survey::new(
-                        now,
-                        cfg.probe_interval,
-                        server,
-                        &link.budget,
-                    ));
+            if first_confirmed {
+                first_confirmed = false;
+                tracing::info!(
+                    server,
+                    packet_fec = session.packet_fec,
+                    wide,
+                    "Tsubasa confirmed transport"
+                );
+                if cfg.adaptive_rate {
+                    let port = if server {
+                        path.wire.addr()?.port()
+                    } else {
+                        path.peer.port()
+                    };
+                    let history =
+                        crate::history::History::open(&cfg, path.peer, port, server).await;
+                    if wide && let Some(previous) = history.last() {
+                        mux.tx.loss = (f64::from(previous.loss_permille) / 1000.).min(0.25);
+                    }
+                    link.budget.attach(history);
+                    if session.survey {
+                        survey = Some(crate::survey::Survey::new(
+                            now,
+                            cfg.probe_interval,
+                            server,
+                            &link.budget,
+                        ));
+                    }
                 }
+            }
+            if wide
+                && now.saturating_duration_since(last_repair.0) >= Duration::from_secs(5)
+                && (mux.recovered(), mux.tx.repairs, mux.tx.retries)
+                    != (last_repair.1, last_repair.2, last_repair.3)
+            {
+                tracing::info!(
+                    recovered = mux.recovered() - last_repair.1,
+                    repairs_queued = mux.tx.repairs - last_repair.2,
+                    retries_queued = mux.tx.retries - last_repair.3,
+                    rtt_ms = mux.tx.rtt().as_millis() as u64,
+                    "Tsubasa repair interval"
+                );
+                last_repair = (now, mux.recovered(), mux.tx.repairs, mux.tx.retries);
             }
             if (requests.is_some() || drain_until.is_some())
                 && let Some(sent) = mux.tx.oldest()

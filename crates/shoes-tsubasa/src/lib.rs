@@ -64,6 +64,9 @@ pub struct Config {
     pub keepalive: Duration,
     pub udp: bool,
     pub fec: bool,
+    /// Offer R1 whole-packet repairs to other selective-ACK peers. A v2
+    /// peer that does not echo the offer always receives v2 symbols.
+    pub packet_fec: bool,
     pub selective_ack: bool,
     pub fec_min: usize,
 }
@@ -92,6 +95,7 @@ impl Config {
             keepalive: Duration::from_secs(15),
             udp: true,
             fec: true,
+            packet_fec: true,
             selective_ack: true,
             fec_min: 2,
         }

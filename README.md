@@ -4,7 +4,7 @@
 
 # meow-rs
 
-[Device builds](https://github.com/Edward-lyz/meow-rs/actions/workflows/devices.yml) include native [Tsubasa v2](crates/shoes-tsubasa/README.md),
+[Device builds](https://github.com/Edward-lyz/meow-rs/actions/workflows/devices.yml) include native [Tsubasa v2 with R1 repair](crates/shoes-tsubasa/README.md),
 Hysteria 2 and AnyTLS. See the [device guide](ORACLE_TRANSPORT.md) for platform
 support, offline validation and rate history. Build from source with
 `cargo build --locked --release -p meow-app --bin meow --features tsubasa`.

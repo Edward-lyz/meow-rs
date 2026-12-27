@@ -40,6 +40,7 @@ pub struct Settings {
     #[serde(alias = "udp_enabled")]
     pub udp: bool,
     pub fec: bool,
+    pub packet_fec: bool,
     pub selective_ack: bool,
     #[serde(alias = "fec_min")]
     pub fec_min: usize,
@@ -77,6 +78,7 @@ impl Default for Settings {
             keep_alive: c.keepalive.as_secs(),
             udp: c.udp,
             fec: c.fec,
+            packet_fec: c.packet_fec,
             selective_ack: c.selective_ack,
             fec_min: c.fec_min,
         }
@@ -116,6 +118,7 @@ impl Settings {
             keepalive: Duration::from_secs(self.keep_alive),
             udp: self.udp,
             fec: self.fec,
+            packet_fec: self.packet_fec,
             selective_ack: self.selective_ack,
             fec_min: self.fec_min,
         }

@@ -141,14 +141,17 @@ const SELECTIVE_ID: &[u8] = b"shoes-sack/1";
 // Optional authenticated offer/echo, independent of the v2 key schedule.
 const SURVEY: u8 = 0xf2;
 const SURVEY_ID: &[u8] = b"shoes-rate/1";
+// R1 is a transport extension, offered inside the authenticated v2 header.
+// It has no dependency on the idle survey, which is off for game sessions.
+const PACKET_FEC: u8 = 0xf4;
+const PACKET_FEC_ID: &[u8] = b"shoes-r1";
 fn header(
     private: &StaticSecret,
     psk: &Key,
     client_key: Option<&[u8; 32]>,
     sid: u32,
     udp: bool,
-    selective: bool,
-    survey: bool,
+    [selective, survey, packet_fec]: [bool; 3],
 ) -> Vec<u8> {
     let ours = PublicKey::from(private).to_bytes();
     let caps = now_caps(udp);
@@ -180,8 +183,13 @@ fn header(
         pkt.extend_from_slice(&[SURVEY, SURVEY_ID.len() as u8]);
         pkt.extend_from_slice(SURVEY_ID);
     }
+    if selective && packet_fec {
+        pkt.extend_from_slice(&[PACKET_FEC, PACKET_FEC_ID.len() as u8]);
+        pkt.extend_from_slice(PACKET_FEC_ID);
+    }
     // The padding is encrypted with the rest of the handshake.
-    pkt.resize(rand::thread_rng().gen_range(128..=280) - 16, 0);
+    let padded = rand::thread_rng().gen_range(128..=280) - 16;
+    pkt.resize(padded.max(pkt.len()), 0);
     let aead = Aes256Gcm::new((&*key).into());
     let tag = aead
         .encrypt_inout_detached((&iv).into(), &ours, (&mut pkt[pos..]).into())
@@ -190,7 +198,7 @@ fn header(
     pkt
 }
 
-fn auth(key: &Key, packet: &mut [u8], response: bool) -> Option<(u32, u64, bool, bool)> {
+fn auth(key: &Key, packet: &mut [u8], response: bool) -> Option<(u32, u64, [bool; 3])> {
     let (head, rest) = packet.split_at_mut_checked(44)?;
     let n = rest.len().checked_sub(16)?;
     let (plain, tag) = rest.split_at_mut(n);
@@ -219,6 +227,7 @@ fn auth(key: &Key, packet: &mut [u8], response: bool) -> Option<(u32, u64, bool,
     let mut caps = 0;
     let mut selective = false;
     let mut survey = false;
+    let mut packet_fec = false;
     while !rest.is_empty() && rest[0] != 0 {
         let typ = rest[0];
         let n = usize::from(*rest.get(1)?);
@@ -239,19 +248,30 @@ fn auth(key: &Key, packet: &mut [u8], response: bool) -> Option<(u32, u64, bool,
             }
             SELECTIVE if field == SELECTIVE_ID => selective = true,
             SURVEY if field == SURVEY_ID => survey = true,
+            PACKET_FEC if field == PACKET_FEC_ID => packet_fec = true,
             _ => {}
         }
     }
     // This transport always requires both reliable streams and the v2 PQ upgrade.
-    (version && caps & (PQ | STREAM) == (PQ | STREAM)).then_some((id, caps, selective, survey))
+    (version && caps & (PQ | STREAM) == (PQ | STREAM)).then_some((
+        id,
+        caps,
+        [selective, survey, packet_fec],
+    ))
 }
 
-pub(crate) struct Initiator(StaticSecret, bool, bool);
+pub(crate) struct Initiator(StaticSecret, bool, bool, bool);
 impl Initiator {
-    pub(crate) fn start(psk: &Key, udp: bool, selective: bool, survey: bool) -> (Self, Vec<u8>) {
+    pub(crate) fn start(
+        psk: &Key,
+        udp: bool,
+        selective: bool,
+        survey: bool,
+        packet_fec: bool,
+    ) -> (Self, Vec<u8>) {
         let secret = fresh_secret();
-        let hello = header(&secret, psk, None, 0, udp, selective, survey);
-        (Self(secret, selective, survey), hello)
+        let hello = header(&secret, psk, None, 0, udp, [selective, survey, packet_fec]);
+        (Self(secret, selective, survey, packet_fec), hello)
     }
     pub(crate) fn finish(&self, psk: &Key, received: &[u8], udp: bool) -> Option<Session> {
         if !(128..=280).contains(&received.len()) {
@@ -260,10 +280,11 @@ impl Initiator {
         let client = PublicKey::from(&self.0).to_bytes();
         let server: [u8; 32] = received[..32].try_into().ok()?;
         let k = expand(&**psk, &[HANDSHAKE, &client, &server]);
-        let (id, caps, echo, rate) = auth(&k, &mut received.to_vec(), true)?;
+        let (id, caps, [echo, rate, repair]) = auth(&k, &mut received.to_vec(), true)?;
         let mut session = Session::new(id, psk, &self.0, &server, true, now_caps(udp) & caps)?;
         session.selective = self.1 && echo;
         session.survey = self.2 && rate;
+        session.packet_fec = self.3 && repair && session.selective;
         Some(session)
     }
 }
@@ -327,6 +348,7 @@ pub(crate) struct Session {
     pub caps: u64,
     pub selective: bool,
     pub survey: bool,
+    pub packet_fec: bool,
     client: bool,
     keys: [Option<Keys>; 2],
     chain: Option<Key>,
@@ -341,26 +363,27 @@ impl Session {
         udp: bool,
         selective: bool,
         survey: bool,
+        packet_fec: bool,
     ) -> Option<([u8; 32], Self, Vec<u8>)> {
         if !(128..=280).contains(&received.len()) || received[..4] != [0; 4] {
             return None;
         }
         let client: [u8; 32] = received[4..36].try_into().ok()?;
         let k = expand(&**psk, &[HANDSHAKE, &client]);
-        let (_, caps, offer, rate) = auth(&k, &mut received[4..], false)?;
+        let (_, caps, [offer, rate, repair]) = auth(&k, &mut received[4..], false)?;
         let secret = fresh_secret();
         let id = OsRng.gen_range(1..=u32::MAX);
         let mut session = Self::new(id, psk, &secret, &client, false, caps & now_caps(udp))?;
         session.selective = offer && selective;
         session.survey = rate && survey;
+        session.packet_fec = repair && packet_fec && session.selective;
         let reply = header(
             &secret,
             psk,
             Some(&client),
             id,
             udp,
-            session.selective,
-            session.survey,
+            [session.selective, session.survey, session.packet_fec],
         );
         Some((client, session, reply))
     }
@@ -397,6 +420,7 @@ impl Session {
             client,
             selective: false,
             survey: false,
+            packet_fec: false,
             keys: [Some(keys), None],
             chain: Some(chain),
             next: [0, 0],
@@ -493,22 +517,25 @@ mod tests {
     #[test]
     fn authenticated_handshake_replay_and_phases() {
         let key = Zeroizing::new([1; 32]);
-        let (c, mut init) = Initiator::start(&key, true, true, true);
+        let (c, mut init) = Initiator::start(&key, true, true, true, true);
         assert!(
             Session::respond(
                 &Zeroizing::new([2; 32]),
                 &mut init.clone(),
                 true,
                 true,
+                true,
                 true
             )
             .is_none()
         );
-        let (_, mut server, reply) = Session::respond(&key, &mut init, true, true, true).unwrap();
+        let (_, mut server, reply) =
+            Session::respond(&key, &mut init, true, true, true, true).unwrap();
         let mut client = c.finish(&key, &reply, true).unwrap();
         assert_eq!(client.id, server.id);
         assert!(client.selective && server.selective);
         assert!(client.survey && server.survey);
+        assert!(client.packet_fec && server.packet_fec);
         assert!(client.seal(&[15]).is_err());
         let mut data = client.seal(&[14, 1]).unwrap();
         let mut bad = data.clone();

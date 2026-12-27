@@ -17,6 +17,8 @@
 
 ## Tsubasa
 
+新版保持 `type: tsubasa`，默认在双方启用 FEC 和选择确认时协商 R1。决策日志中的 `packet_fec=true` 表示已经启用整包修复。旧节点沿用原配置。要恢复原分组方式，在双方的新程序上设置 `packet-fec: false`。安装包中 `examples/` 提供仅监听本机的旧客户端入口示例，使用前替换占位值和证书。
+
 两端的承载必须一致。使用 Linux FakeTCP 节点时选择 `carrier: faketcp` 和 IPv4，进程需要原始套接字权限，默认规则管理还需网络管理权限及 iptables。只有 PPPoE 需要时才按实际网卡设置 `receive-interface`。macOS 和 Windows 直接连服务器时，使用 HY2 或 AnyTLS，或配合专门的 Tsubasa UDP 服务端。走家庭透明代理时由网关负责 FakeTCP。
 
 普通会话可用 `handshake-paths: 2` 让两次握手择优，只在胜出的会话发送业务。设置 `adaptive-rate: true`，并按实际发送方向配置 `max-rate`（bit/s）。`probe-interval: 600` 允许空闲时每十分钟探测，游戏会话建议设为 0。小数据报可以设置 `udp-copies: 4` 和 `udp-copy-max: 512`，四份都计入预算。
