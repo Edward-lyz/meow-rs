@@ -138,14 +138,14 @@ mv CHANGELOG.md.tmp CHANGELOG.md
 cur_re=${cur//./\\.}
 sed_inplace "/^\[workspace\.package\]/,/^\[/ s/^version = \"$cur_re\"/version = \"$new\"/" Cargo.toml
 for manifest in Cargo.toml crates/*/Cargo.toml; do
-  sed_inplace "/path = \"[^\"]*meow-[a-z0-9-]+\"/ s/version = \"$cur_re\"/version = \"$new\"/" "$manifest"
+  sed_inplace "/path = \"[^\"]*(meow-[a-z0-9-]+|shoes-tsubasa)\"/ s/version = \"$cur_re\"/version = \"$new\"/" "$manifest"
   if [ "$manifest" != Cargo.toml ]; then
     sed_inplace "/^\[package\]/,/^\[/ s/^version = \"$cur_re\"/version = \"$new\"/" "$manifest"
   fi
 done
 
 [ "$(workspace_version)" = "$new" ] || die "failed to bump [workspace.package] version"
-if stale=$(grep -nE "path = \"[^\"]*meow-[a-z0-9-]+\".*version = \"$cur_re\"|^version = \"$cur_re\"" \
+if stale=$(grep -nE "path = \"[^\"]*(meow-[a-z0-9-]+|shoes-tsubasa)\".*version = \"$cur_re\"|^version = \"$cur_re\"" \
   Cargo.toml crates/*/Cargo.toml); then
   die "manifest lines still at $cur:"$'\n'"$stale"
 fi

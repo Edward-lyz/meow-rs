@@ -123,7 +123,7 @@ wireguard = [
 ]
 
 [dependencies]
-shoes-tsubasa = {path="../shoes-tsubasa", optional=true}
+shoes-tsubasa = { workspace = true, optional = true }
 meow-common = { workspace = true }
 meow-dns = { workspace = true }
 meow-transport = { workspace = true, features = ["tls", "ws"] }
