@@ -585,7 +585,7 @@ mod tests {
                 .is_err());
         })
         .await
-        .unwrap()
+        .unwrap();
     }
 
     #[tokio::test]
