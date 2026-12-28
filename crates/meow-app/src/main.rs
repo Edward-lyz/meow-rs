@@ -324,12 +324,24 @@ fn main() -> Result<()> {
     disable_linux_thp_default();
 
     // nyanpasu uses -v to query version (mihomo format)
-    if std::env::args_os().any(|a| a == "-v") {
+    let mut argv: Vec<_> = std::env::args_os().collect();
+    if argv.iter().any(|a| a == "-v") {
         println!("Meow Meta {}", env!("MEOW_VERSION"));
         return Ok(());
     }
 
-    let args = Args::parse();
+    // ClashMac launches the core with Go's single-dash controller flags.
+    // Translate just these two tokens, keeping values and positional paths
+    // after the option terminator intact. Clap still validates the options.
+    for arg in argv.iter_mut().skip(1) {
+        match arg.to_str() {
+            Some("--") => break,
+            Some("-ext-ctl") => *arg = "--ext-ctl".into(),
+            Some("-secret") => *arg = "--secret".into(),
+            _ => {}
+        }
+    }
+    let args = Args::parse_from(argv);
     meow_config::set_external_plugins_allowed(!args.no_external_plugins);
 
     // Hard-error on unsupported flags instead of silently ignoring them.
