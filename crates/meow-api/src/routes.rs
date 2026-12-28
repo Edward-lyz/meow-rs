@@ -907,11 +907,45 @@ struct ProxiesResponse {
     proxies: std::collections::HashMap<String, ProxyInfo>,
 }
 
-async fn get_proxies(State(state): State<Arc<AppState>>) -> Json<ProxiesResponse> {
+async fn get_proxies(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Json<ProxiesResponse> {
     let route = state.tunnel.route_snapshot();
     let mut result = std::collections::HashMap::new();
     for (name, proxy) in route.proxies.iter() {
         result.insert(name.to_string(), ProxyInfo::from_proxy(proxy, ""));
+    }
+    // ClashMac joins group members to this response for type and delay.
+    // Keep the stock route-table view for every other dashboard.
+    if request
+        .headers()
+        .get(header::USER_AGENT)
+        .is_some_and(|ua| ua.as_bytes().starts_with(b"ClashMac/"))
+    {
+        let mut missing: std::collections::HashSet<_> = result
+            .values()
+            .flat_map(|info| info.all.iter().flatten())
+            .filter(|name| !result.contains_key(name.as_str()))
+            .cloned()
+            .collect();
+        // Match find_proxy's precedence without rescanning each provider for
+        // every member. Release registry guards before reading provider slots.
+        let providers: BTreeMap<_, _> = state
+            .proxy_providers
+            .iter()
+            .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+            .collect();
+        for (provider, source) in providers {
+            if missing.is_empty() {
+                break;
+            }
+            for proxy in source.proxies() {
+                if let Some(name) = missing.take(proxy.name()) {
+                    result.insert(name, ProxyInfo::from_proxy(&proxy, &provider));
+                }
+            }
+        }
     }
     Json(ProxiesResponse { proxies: result })
 }

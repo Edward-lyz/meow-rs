@@ -1489,6 +1489,21 @@ async fn provider_members_carry_provider_name() {
         serde_json::json!(["home", "hk-01", "jp-01"])
     );
 
+    // ClashMac joins group members to this listing instead of querying
+    // /providers/proxies. The normal client above still sees the stock list.
+    let list = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::get("/proxies")
+                .header("user-agent", "ClashMac/364")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let listed = body_json(list).await;
+    assert_eq!(listed["proxies"]["hk-01"]["provider-name"], "airport");
+    assert_eq!(listed["proxies"]["home"]["provider-name"], "");
+
     // A provider node resolves on `/proxies/{name}` too, naming its provider.
     let (status, node) = get_json(&state, "/proxies/hk-01").await;
     assert_eq!(status, StatusCode::OK, "{node}");
@@ -1504,7 +1519,7 @@ async fn provider_members_carry_provider_name() {
 /// `/providers/proxies/{provider}/{name}/healthcheck` probes.
 #[tokio::test]
 async fn provider_member_delay_resolves_through_proxies_route() {
-    let nodes = socks5_nodes(&["hk-01"], spawn_socks5_relay().await);
+    let nodes = socks5_nodes(&["hk-01", "hk 02"], spawn_socks5_relay().await);
     let state = state_with_file_providers(AIRPORT_CONFIG, &[("airport", nodes.as_str())]).await;
     let origin = spawn_sub_origin("").await;
     let url = format!("http://{origin}/generate_204");
@@ -1536,6 +1551,22 @@ async fn provider_member_delay_resolves_through_proxies_route() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(node.delay_history().len(), 2);
+
+    // ClashMac 27.1.9 escapes the percent sign in the already encoded name.
+    let double = format!("/proxies/hk%252002/delay?url={url}&timeout=5000");
+    let (status, _) = get_json(&state, &double).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let response = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::get(double)
+                .header("user-agent", "ClashMac/364")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_json(response).await["delay"].as_u64().unwrap() >= 1);
 
     let (status, body) = get_json(
         &state,

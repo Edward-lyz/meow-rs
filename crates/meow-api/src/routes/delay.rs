@@ -67,6 +67,7 @@ pub(super) async fn get_proxy_delay(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
     Query(params): Query<DelayParams>,
+    request: Request,
 ) -> Response {
     let timeout = match parse_delay_params(&params) {
         Ok(t) => t,
@@ -78,7 +79,20 @@ pub(super) async fn get_proxy_delay(
     let route = state.tunnel.route_snapshot();
     // upstream: hub/route/proxies.go::getProxyDelay — findProxyByName
     // middleware; provider members also resolve here (see `find_proxy`).
-    let Some((proxy, _)) = find_proxy(&state, &route.proxies, &name) else {
+    let mut target = find_proxy(&state, &route.proxies, &name);
+    // ClashMac 27.1.9 sends spaces as %2520. Axum has decoded one layer.
+    // Prefer exact names, including literal "%20", and only retry spaces
+    // for a delay probe. Never reinterpret a path or a selection request.
+    if target.is_none()
+        && name.contains("%20")
+        && request
+            .headers()
+            .get(header::USER_AGENT)
+            .is_some_and(|ua| ua.as_bytes().starts_with(b"ClashMac/"))
+    {
+        target = find_proxy(&state, &route.proxies, &name.replace("%20", " "));
+    }
+    let Some((proxy, _)) = target else {
         return msg_err(StatusCode::NOT_FOUND, "resource not found");
     };
     // `route` stays alive across the probe — it owns this generation's
